@@ -834,6 +834,13 @@ class HomeViewModel extends ChangeNotifier {
     }
   }
 
+  /// Queries VPS for any background Responses API task associated with the
+  /// conversation's latest assistant message and restores or resumes it.
+  Future<void> syncPendingBackgroundResponses({String? conversationId}) =>
+      _chatActions.syncPendingBackgroundResponses(
+        conversationId: conversationId,
+      );
+
   @visibleForTesting
   static int? computeNextVersionSelection({
     required List<ChatMessage> versionsBefore,

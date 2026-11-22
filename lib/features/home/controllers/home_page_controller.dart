@@ -4202,7 +4202,7 @@ class HomePageController extends ChangeNotifier {
       if (_startupWarmupDeferred) _scheduleStartupWarmup();
       ScreenWakelock.reassert();
       unawaited(
-        _chatActions.syncPendingBackgroundResponses(
+        _viewModel.syncPendingBackgroundResponses(
           conversationId: _chatController.currentConversation?.id,
         ),
       );
@@ -4286,7 +4286,7 @@ class HomePageController extends ChangeNotifier {
     }
     _viewModel.restoreRetryUiFromStreamingState();
     unawaited(
-      _chatActions.syncPendingBackgroundResponses(
+      _viewModel.syncPendingBackgroundResponses(
         conversationId: _chatController.currentConversation?.id,
       ),
     );

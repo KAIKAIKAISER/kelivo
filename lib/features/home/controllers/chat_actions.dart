@@ -2211,7 +2211,11 @@ class ChatActions {
   Future<void> syncPendingBackgroundResponses({String? conversationId}) async {
     final cid = conversationId ?? chatController.currentConversation?.id;
     if (cid == null || cid.isEmpty) return;
-    if (isStreaming(cid) || _syncingBackgroundConversations.contains(cid)) return;
+    if (_hasActiveGeneration(cid) ||
+        isSendInFlight(cid) ||
+        _syncingBackgroundConversations.contains(cid)) {
+      return;
+    }
 
     final messages = _messages;
     if (messages.isEmpty) return;
