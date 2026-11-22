@@ -347,8 +347,6 @@ jobs:
         include:
           - renderer: Impeller
             suffix: ''
-          - renderer: Skia
-            suffix: '-NoImpeller'
     env:
       PACKAGE_SUFFIX: ${{ matrix.suffix }}
 
@@ -415,10 +413,6 @@ jobs:
       - name: 🏗️ 构建 Windows
         run: flutter build windows --release
 
-      - name: 📦 打包 ZIP
-        shell: pwsh
-        run: |
-          Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath "Kelivo_windows_$($env:VERSION)$($env:PACKAGE_SUFFIX).zip"
       - name: 🔧 安装 Inno Setup
         run: choco install innosetup -y
 
@@ -508,15 +502,7 @@ jobs:
           tag_name: ${{ github.event.inputs.release_tag }}
           name: ${{ github.event.inputs.release_tag }}
           prerelease: ${{ github.event.inputs.prerelease }}
-          files: |
-            Kelivo_windows_*.zip
-            Kelivo_windows_*_setup.exe
-      - name: 📤 上传构建产物 (ZIP)
-        uses: actions/upload-artifact@v4
-        with:
-          name: Windows-ZIP${{ matrix.suffix }}
-          path: Kelivo_windows_*.zip
-
+          files: Kelivo_windows_*_setup.exe
       - name: 📤 上传构建产物 (Installer)
         uses: actions/upload-artifact@v4
         with:
