@@ -186,11 +186,11 @@ void main() {
   });
 
   test('prompt cap counts Unicode scalar values, including the final pair', () {
-    final exact = 'a' * 99999 + '😀';
+    final exact = 'a' * (kMaxAttachmentTextCharacters - 1) + '😀';
     expect(decode(utf8.encode(exact)).truncated, isFalse);
     final result = decode(utf8.encode('$exact尾'));
     expect(result.text, exact);
-    expect(result.count, 100000);
+    expect(result.count, kMaxAttachmentTextCharacters);
     expect(result.truncated, isTrue);
   });
 
@@ -245,8 +245,8 @@ void main() {
         path: file.path,
         mime: 'text/plain',
       );
-      expect(result.text, expected + 'a' * 99998);
-      expect(result.count, 100000);
+      expect(result.text, expected + 'a' * (kMaxAttachmentTextCharacters - 2));
+      expect(result.count, kMaxAttachmentTextCharacters);
       expect(result.truncated, isTrue);
     }
   });

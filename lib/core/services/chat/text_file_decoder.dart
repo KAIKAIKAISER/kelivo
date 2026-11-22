@@ -9,7 +9,7 @@ import '../../../utils/utf16_safe_cut.dart';
 import 'chinese_text_frequency.dart';
 
 const kMaxDocumentExtractBytes = 16 * 1024 * 1024;
-const kMaxAttachmentTextCharacters = 100000;
+const kMaxAttachmentTextCharacters = 1000000;
 
 class DocumentText {
   const DocumentText(this.text, {this.truncated = false, this.count = 0});
