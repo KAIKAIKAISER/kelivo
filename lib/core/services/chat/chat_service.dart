@@ -255,6 +255,7 @@ class ChatService extends ChangeNotifier {
     claudeThinkingRecoveryArtifactKind,
     geminiThoughtSignatureArtifactKind,
     responsesTurnArtifactKind,
+    responsesResponseIdArtifactKind,
   };
   final Map<String, Map<String, String>> _providerArtifactsCache = {};
 

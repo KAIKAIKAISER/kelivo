@@ -6,6 +6,7 @@ import '../../stream/stream_chunk.dart';
 import '../../stream/stream_chunk_decoder.dart';
 import '../../stream/stream_chunk_ids.dart';
 import 'openai_request_shaping.dart';
+import 'responses_history.dart';
 
 class ResponsesFunctionCall {
   ResponsesFunctionCall({
@@ -71,6 +72,9 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
   String? finishReason;
   bool completed = false;
   int approxCompletionChars = 0;
+  String? responseId;
+  int? lastSequenceNumber;
+  bool _emittedResponseIdArtifact = false;
 
   final _outputItems = <int, Map<String, dynamic>>{};
   List<Map<String, dynamic>> get outputItems => [
@@ -182,6 +186,15 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
       return const DecodeResult();
     }
 
+    if (obj['sequence_number'] is num) {
+      lastSequenceNumber = (obj['sequence_number'] as num).toInt();
+    }
+    final respObj = obj['response'];
+    final idCandidate = (respObj is Map ? respObj['id'] : null) ?? obj['id'];
+    if (idCandidate is String && idCandidate.isNotEmpty && responseId == null) {
+      responseId = idCandidate;
+    }
+
     final chunks = <StreamChunk>[];
     try {
       _parseEvent(obj, chunks);
@@ -218,6 +231,13 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
       _ids.indexed('reasoning', _readInt(obj['output_index']));
 
   void _parseEvent(Map<String, dynamic> obj, List<StreamChunk> chunks) {
+    if (responseId != null && !_emittedResponseIdArtifact) {
+      _emittedResponseIdArtifact = true;
+      chunks.add(ProviderArtifact(
+        kind: responsesResponseIdArtifactKind,
+        payload: responseId!,
+      ));
+    }
     final type = obj['type'];
     if (type == 'response.output_text.delta') {
       final delta = obj['delta'];

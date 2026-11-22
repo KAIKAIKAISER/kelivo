@@ -394,6 +394,7 @@ Future<Map<String, dynamic>> buildOpenAIResponsesBody(
     'model': upstreamModelId,
     'input': input,
     'stream': stream,
+    'background': true,
     if (instructions.isNotEmpty) 'instructions': instructions,
     if (temperature != null) 'temperature': temperature,
     if (topP != null) 'top_p': topP,

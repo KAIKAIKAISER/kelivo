@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import '../../../network/provider_http_exception.dart';
 import '../../../../models/image_context.dart';
 import '../../request_image_context.dart';
@@ -450,4 +451,145 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
     retryRound: retryRound,
     usageOf: () => usage,
   );
+}
+
+Uri responsesItemUri(Uri baseResponsesUrl, String responseId, {Map<String, String>? query}) {
+  var path = baseResponsesUrl.path;
+  if (!path.endsWith('/')) path += '/';
+  path += responseId;
+  return baseResponsesUrl.replace(
+    path: path,
+    queryParameters: query != null && query.isNotEmpty ? query : null,
+  );
+}
+
+Future<Map<String, dynamic>?> fetchOpenAIResponseStatus({
+  required http.Client client,
+  required ProviderConfig config,
+  required String modelId,
+  required Uri url,
+  required String responseId,
+  Map<String, String>? extraHeaders,
+}) async {
+  final targetUrl = responsesItemUri(url, responseId);
+  final req = http.Request('GET', targetUrl);
+  req.headers.addAll(
+    customHeaders(
+      config,
+      modelId,
+      baseHeaders: <String, String>{
+        'Authorization': 'Bearer ${apiKeyForRequest(config, modelId)}',
+        'Accept': 'application/json',
+      },
+      assistantHeaders: extraHeaders,
+    ),
+  );
+  try {
+    final resp = await client.send(req);
+    if (resp.statusCode >= 200 && resp.statusCode < 300) {
+      final body = await resp.stream.bytesToString();
+      final decoded = jsonDecode(body);
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+    }
+  } catch (e) {
+    debugPrint('[ResponsesAPI] fetchStatus error: $e');
+  }
+  return null;
+}
+
+Stream<StreamChunk> resumeOpenAIResponsesStream({
+  required http.Client client,
+  required ProviderConfig config,
+  required String modelId,
+  required Uri url,
+  required String responseId,
+  required ResponsesStreamDecoder decoder,
+  int? startingAfter,
+  Map<String, String>? extraHeaders,
+}) async* {
+  final query = <String, String>{
+    'stream': 'true',
+    if (startingAfter != null && startingAfter >= 0)
+      'starting_after': startingAfter.toString(),
+  };
+  final targetUrl = responsesItemUri(url, responseId, query: query);
+  final req = http.Request('GET', targetUrl);
+  req.headers.addAll(
+    customHeaders(
+      config,
+      modelId,
+      baseHeaders: <String, String>{
+        'Authorization': 'Bearer ${apiKeyForRequest(config, modelId)}',
+        'Accept': 'text/event-stream',
+      },
+      assistantHeaders: extraHeaders,
+    ),
+  );
+  final resp = await client.send(req);
+  if (resp.statusCode < 200 || resp.statusCode >= 300) {
+    final errorBody = await resp.stream.bytesToString();
+    throw ProviderHttpException(resp, errorBody);
+  }
+  final sse = rethrowFollowUpStreamErrors(resp.stream.transform(utf8.decoder));
+  yield* decodeSseEvents(
+    parseSseEventStrings(sse),
+    decoder,
+    deferIncomplete: true,
+  );
+}
+
+/// Extracts concatenated assistant output text from a Responses API JSON object.
+String extractResponsesOutputText(Map responseObj) {
+  final resp = responseObj['response'] is Map
+      ? responseObj['response'] as Map
+      : responseObj;
+  final output = resp['output'];
+  final textBuffer = StringBuffer();
+  if (output is List) {
+    for (final item in output) {
+      if (item is Map &&
+          item['type'] == 'message' &&
+          item['content'] is List) {
+        for (final part in item['content']) {
+          if (part is Map &&
+              (part['type'] == 'output_text' || part['type'] == 'text')) {
+            textBuffer.write(part['text'] ?? '');
+          }
+        }
+      }
+    }
+  }
+  if (textBuffer.isEmpty && resp['output_text'] is String) {
+    textBuffer.write(resp['output_text']);
+  }
+  return textBuffer.toString();
+}
+
+/// Requests server-side cancellation for an active background response task.
+Future<void> cancelOpenAIResponse({
+  required http.Client client,
+  required ProviderConfig config,
+  required String modelId,
+  required Uri url,
+  required String responseId,
+  Map<String, String>? extraHeaders,
+}) async {
+  final cancelUrl = responsesItemUri(url, '$responseId/cancel');
+  final req = http.Request('POST', cancelUrl);
+  req.headers.addAll(
+    customHeaders(
+      config,
+      modelId,
+      baseHeaders: <String, String>{
+        'Authorization': 'Bearer ${apiKeyForRequest(config, modelId)}',
+      },
+      assistantHeaders: extraHeaders,
+    ),
+  );
+  try {
+    final resp = await client.send(req);
+    await resp.stream.drain<void>();
+  } catch (e) {
+    debugPrint('[ResponsesAPI] cancel error: $e');
+  }
 }

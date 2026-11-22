@@ -36,6 +36,9 @@ import '../../../core/providers/assistant_provider.dart';
 import '../../../core/providers/settings_provider.dart';
 import '../../../core/models/reasoning_request.dart';
 import '../../../core/services/api/chat_api_service.dart';
+import 'package:http/http.dart' as http;
+import '../../../core/services/api/providers/openai/responses_api.dart';
+import '../../../core/services/api/providers/openai/responses_decoder.dart';
 import '../../../core/services/api/providers/openai/responses_history.dart';
 import '../../../core/services/api/providers/claude/claude_history.dart';
 import '../../../core/services/api/reasoning/reasoning_selection.dart';
@@ -2201,6 +2204,133 @@ class ChatActions {
     return operation;
   }
 
+  final Set<String> _syncingBackgroundConversations = <String>{};
+
+  /// Queries the VPS for any in-flight or completed background generation
+  /// task associated with the active conversation's latest assistant message.
+  Future<void> syncPendingBackgroundResponses({String? conversationId}) async {
+    final cid = conversationId ?? chatController.currentConversation?.id;
+    if (cid == null || cid.isEmpty) return;
+    if (isStreaming(cid) || _syncingBackgroundConversations.contains(cid)) return;
+
+    final messages = _messages;
+    if (messages.isEmpty) return;
+    final lastMessage = messages.last;
+    if (lastMessage.role != 'assistant') return;
+
+    final genState = lastMessage.generationState;
+    if (genState == GenerationRunState.completed ||
+        genState == GenerationRunState.cancelled) {
+      return;
+    }
+
+    final responseId = chatService.getProviderArtifactForMessage(
+      lastMessage,
+      responsesResponseIdArtifactKind,
+    );
+    if (responseId == null || responseId.isEmpty) return;
+
+    final providerId = lastMessage.providerId;
+    final modelId = lastMessage.modelId;
+    if (providerId == null ||
+        providerId.isEmpty ||
+        modelId == null ||
+        modelId.isEmpty) {
+      return;
+    }
+
+    _syncingBackgroundConversations.add(cid);
+    final client = http.Client();
+    try {
+      final settings = contextProvider.read<SettingsProvider>();
+      final config = settings.getProviderConfig(providerId);
+      final url = nativeResponsesEndpoint(config);
+
+      final statusObj = await fetchOpenAIResponseStatus(
+        client: client,
+        config: config,
+        modelId: modelId,
+        url: url,
+        responseId: responseId,
+      );
+      if (statusObj == null) return;
+
+      final status =
+          (statusObj['status'] ?? statusObj['response']?['status'])?.toString();
+      if (status == 'completed') {
+        final fullText = extractResponsesOutputText(statusObj);
+        if (fullText.isNotEmpty && fullText != lastMessage.content) {
+          final resp = statusObj['response'] is Map
+              ? statusObj['response'] as Map
+              : statusObj;
+          final usageObj = resp['usage'];
+          final totalTokens = usageObj is Map
+              ? (usageObj['total_tokens'] as num?)?.toInt()
+              : null;
+          await chatController.updateMessage(
+            lastMessage.id,
+            content: fullText,
+            totalTokens: totalTokens,
+            isStreaming: false,
+          );
+          final idx = _messages.indexWhere((m) => m.id == lastMessage.id);
+          if (idx != -1) {
+            _messages[idx].hydrateGenerationState(GenerationRunState.completed);
+          }
+          onMessagesChanged?.call();
+        }
+      } else if (status == 'in_progress' || status == 'queued') {
+        await chatController.updateMessage(lastMessage.id, isStreaming: true);
+        final decoder = ResponsesStreamDecoder(sourceId: 'bg-resume');
+        final textBuffer = StringBuffer();
+        var lastFlushAt = DateTime.now();
+        await for (final chunk in resumeOpenAIResponsesStream(
+          client: client,
+          config: config,
+          modelId: modelId,
+          url: url,
+          responseId: responseId,
+          decoder: decoder,
+        )) {
+          if (chunk is TextDelta && chunk.text.isNotEmpty) {
+            textBuffer.write(chunk.text);
+            final now = DateTime.now();
+            if (now.difference(lastFlushAt).inMilliseconds >= 120) {
+              lastFlushAt = now;
+              final current = textBuffer.toString();
+              if (current.length > lastMessage.content.length) {
+                await chatController.updateMessage(
+                  lastMessage.id,
+                  content: current,
+                  isStreaming: true,
+                );
+              }
+            }
+          }
+        }
+        final finalText = textBuffer.toString();
+        final resolvedText =
+            finalText.isNotEmpty ? finalText : lastMessage.content;
+        await chatController.updateMessage(
+          lastMessage.id,
+          content: resolvedText,
+          totalTokens: decoder.usage?.totalTokens,
+          isStreaming: false,
+        );
+        final idx = _messages.indexWhere((m) => m.id == lastMessage.id);
+        if (idx != -1 && decoder.completed) {
+          _messages[idx].hydrateGenerationState(GenerationRunState.completed);
+        }
+        onMessagesChanged?.call();
+      }
+    } catch (e) {
+      debugPrint('[ChatActions] syncPendingBackgroundResponses error: $e');
+    } finally {
+      _syncingBackgroundConversations.remove(cid);
+      client.close();
+    }
+  }
+
   Future<void> _cancelStreamingByIdOnce(
     String cid, {
     required bool userRequested,
@@ -2233,6 +2363,36 @@ class ChatActions {
     if (visibleStreaming != null) {
       _streamingStates[visibleStreaming.id]?.stopRequested = true;
       onFileProcessingFinished?.call(visibleStreaming.id);
+
+      if (userRequested) {
+        final responseId = chatService.getProviderArtifactForMessage(
+          visibleStreaming,
+          responsesResponseIdArtifactKind,
+        );
+        final providerId = visibleStreaming.providerId;
+        final modelId = visibleStreaming.modelId;
+        if (responseId != null &&
+            responseId.isNotEmpty &&
+            providerId != null &&
+            providerId.isNotEmpty &&
+            modelId != null &&
+            modelId.isNotEmpty) {
+          try {
+            final settings = contextProvider.read<SettingsProvider>();
+            final config = settings.getProviderConfig(providerId);
+            final client = http.Client();
+            unawaited(
+              cancelOpenAIResponse(
+                client: client,
+                config: config,
+                modelId: modelId,
+                url: nativeResponsesEndpoint(config),
+                responseId: responseId,
+              ).whenComplete(client.close),
+            );
+          } catch (_) {}
+        }
+      }
     }
 
     // Abort the HTTP request before waiting on the subscription: the barrier

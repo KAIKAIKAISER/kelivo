@@ -10,6 +10,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../../../models/model_spec.dart';
@@ -569,10 +570,11 @@ Stream<StreamChunk> sendOpenAIStream(
           sourceId: 'round-${streamRound++}',
         );
 
-  await for (final event in parseSseEventStrings(
-    sse,
-    recoverAdjacentJsonDataRecords: config.useResponseApi != true,
-  )) {
+  try {
+    await for (final event in parseSseEventStrings(
+      sse,
+      recoverAdjacentJsonDataRecords: config.useResponseApi != true,
+    )) {
     final data = event.data;
     final incomplete = data.isNotEmpty && data != '[DONE]'
         ? throwIfInBandStreamError(
@@ -742,6 +744,85 @@ Stream<StreamChunk> sendOpenAIStream(
       rethrow;
     } catch (e) {
       // Skip malformed JSON
+    }
+  }
+  } catch (streamError) {
+    if (config.useResponseApi != true ||
+        responsesDecoder == null ||
+        responsesDecoder.responseId == null ||
+        responsesDecoder.completed) {
+      rethrow;
+    }
+    debugPrint('[ResponsesStream] Initial stream interrupted ($streamError), attempting resume...');
+  }
+  if (config.useResponseApi == true &&
+      responsesDecoder != null &&
+      responsesDecoder.responseId != null &&
+      !responsesDecoder.completed) {
+    const maxRetries = 3;
+    var consecutiveFailures = 0;
+    while (!responsesDecoder.completed && consecutiveFailures < maxRetries) {
+      final beforeSeq = responsesDecoder.lastSequenceNumber;
+      try {
+        await Future.delayed(Duration(milliseconds: 500 * (consecutiveFailures + 1)));
+        final resumeStream = resumeOpenAIResponsesStream(
+          client: client,
+          config: config,
+          modelId: modelId,
+          url: url,
+          responseId: responsesDecoder.responseId!,
+          decoder: responsesDecoder,
+          startingAfter: responsesDecoder.lastSequenceNumber,
+          extraHeaders: extraHeaders,
+        );
+        await for (final chunk in resumeStream) {
+          yield chunk;
+        }
+        if (responsesDecoder.completed) {
+          break;
+        }
+        if (responsesDecoder.lastSequenceNumber != beforeSeq) {
+          consecutiveFailures = 0;
+        } else {
+          consecutiveFailures++;
+        }
+      } catch (retryError) {
+        consecutiveFailures++;
+        debugPrint('[ResponsesStream] Auto-resume attempt $consecutiveFailures failed: $retryError');
+      }
+    }
+    if (!responsesDecoder.completed) {
+      final statusObj = await fetchOpenAIResponseStatus(
+        client: client,
+        config: config,
+        modelId: modelId,
+        url: url,
+        responseId: responsesDecoder.responseId!,
+        extraHeaders: extraHeaders,
+      );
+      final respObj = statusObj?['response'] is Map
+          ? statusObj!['response'] as Map
+          : statusObj;
+      if (respObj != null && respObj['status'] == 'completed') {
+        final fullText = extractResponsesOutputText(respObj);
+        final emittedSoFar = responsesDecoder.approxCompletionChars;
+        if (fullText.isNotEmpty && fullText.length > emittedSoFar) {
+          final remaining = fullText.substring(emittedSoFar);
+          yield* emitDelta(
+            ids: StreamChunkIds('round-0'),
+            content: remaining,
+            usage: responsesDecoder.usage,
+          );
+          responsesDecoder.approxCompletionChars = fullText.length;
+        }
+        responsesDecoder.finishReason =
+            responsesFinishReason(respObj) ?? 'completed';
+        responsesDecoder.completed = true;
+      } else {
+        throw HttpException(
+          'Background response ${responsesDecoder.responseId} interrupted before completion',
+        );
+      }
     }
   }
 

@@ -11,6 +11,7 @@ import '../../stream/stream_chunk_emit.dart';
 import 'openai_tool_transcript.dart';
 
 const responsesTurnArtifactKind = 'responses_turn';
+const responsesResponseIdArtifactKind = 'responses_response_id';
 
 /// Each request records its own cumulative rounds. A resumed message owns
 /// earlier rounds too, so prepend its snapshot from before this request, not

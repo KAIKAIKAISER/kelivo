@@ -4201,6 +4201,11 @@ class HomePageController extends ChangeNotifier {
     if (state == AppLifecycleState.resumed) {
       if (_startupWarmupDeferred) _scheduleStartupWarmup();
       ScreenWakelock.reassert();
+      unawaited(
+        _chatActions.syncPendingBackgroundResponses(
+          conversationId: _chatController.currentConversation?.id,
+        ),
+      );
     }
   }
 
@@ -4280,6 +4285,11 @@ class HomePageController extends ChangeNotifier {
       }
     }
     _viewModel.restoreRetryUiFromStreamingState();
+    unawaited(
+      _chatActions.syncPendingBackgroundResponses(
+        conversationId: _chatController.currentConversation?.id,
+      ),
+    );
   }
 
   void _restoreAssistantMessageUiState(ChatMessage message) {
