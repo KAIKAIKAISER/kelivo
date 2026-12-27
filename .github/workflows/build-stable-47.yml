@@ -263,7 +263,9 @@ jobs:
             fi
 
             # Host-only tools (fakefsify/ish) are only used to build alpine-rootfs.zip and are never bundled into the iOS app.
+            # Pre-stamp build/.kelivo-ish-build (leaving build/iphoneos/.kelivo-ish-build absent) so build_ish.sh still compiles iphoneos libs & vdso without wiping our stubs via clean_build.
             mkdir -p ios/sandbox/build
+            ios/sandbox/build_ish.sh fingerprint > ios/sandbox/build/.kelivo-ish-build
             for tool in fakefsify ish; do
               if [ ! -x "ios/sandbox/build/$tool" ]; then
                 printf '#!/bin/sh\necho "stub %s"\n' "$tool" > "ios/sandbox/build/$tool"
