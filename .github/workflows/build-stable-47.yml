@@ -210,7 +210,29 @@ jobs:
 
       - name: 🧰 准备 iSH 沙箱产物
         run: |
-          brew install meson ninja llvm lld libarchive
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install meson ninja llvm lld libarchive
+          else
+            command -v meson >/dev/null 2>&1 || brew install meson
+            command -v ninja >/dev/null 2>&1 || brew install ninja
+            brew list libarchive >/dev/null 2>&1 || brew install libarchive
+            if [ ! -x "/usr/local/opt/llvm/bin/clang" ] && brew --prefix llvm@20 >/dev/null 2>&1 && [ -x "$(brew --prefix llvm@20)/bin/clang" ]; then
+              ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm
+            fi
+            if [ ! -x "/usr/local/opt/llvm/bin/clang" ] || [ ! -x "/usr/local/opt/llvm/bin/ld.lld" ]; then
+              echo "Downloading prebuilt LLVM 19.1.7 macOS X64 (clang + ld.lld)..."
+              curl -fsSL --retry 3 --connect-timeout 30 \
+                https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz \
+                -o /tmp/llvm19.tar.xz
+              mkdir -p /tmp/llvm19
+              tar -xf /tmp/llvm19.tar.xz -C /tmp/llvm19 --strip-components=1
+              ln -sfn /tmp/llvm19 /usr/local/opt/llvm
+            fi
+            ls -la /usr/local/opt/llvm/bin/clang /usr/local/opt/llvm/bin/ld.lld
+          fi
           ios/sandbox/ensure_artifacts.sh
 
       - name: 🏗️ 构建 iOS (无签名)
