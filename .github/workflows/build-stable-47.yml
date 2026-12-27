@@ -21,9 +21,9 @@ on:
         type: boolean
 
       ios_runner:
-        description: 'iOS 构建 Runner 标签（默认 macos-15，ARM64 池且内置 Xcode 26.3）'
+        description: 'iOS 构建 Runner 标签（默认 macos-26-intel 规避 arm64 拥堵）'
         required: false
-        default: 'macos-15'
+        default: 'macos-26-intel'
         type: string
 
       build_mac:
@@ -163,7 +163,7 @@ jobs:
   ios:
     if: ${{ github.event.inputs.build_ios == 'true' }}
     name: 构建 iOS
-    runs-on: ${{ github.event.inputs.ios_runner || 'macos-15' }}
+    runs-on: ${{ github.event.inputs.ios_runner || 'macos-26-intel' }}
     permissions: write-all
 
     steps:
@@ -221,8 +221,56 @@ jobs:
 
       - name: 🧰 准备 iSH 沙箱产物
         run: |
+          set -euo pipefail
           export HOMEBREW_NO_AUTO_UPDATE=1
-          brew install meson ninja llvm lld libarchive
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install meson ninja llvm lld libarchive
+          else
+            # Intel macOS (macos-26-intel): avoid Homebrew source builds and x86_64 host-only iSH stubs
+            if ! command -v meson >/dev/null 2>&1; then
+              pip3 install --user --break-system-packages meson
+              USER_BIN="$(python3 -m site --user-base)/bin"
+              sudo ln -sfn "$USER_BIN/meson" /usr/local/bin/meson
+            fi
+            command -v meson
+            command -v ninja
+
+            if [ ! -x "/usr/local/opt/llvm/bin/clang" ] && brew --prefix llvm@20 >/dev/null 2>&1 && [ -x "$(brew --prefix llvm@20)/bin/clang" ]; then
+              ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm
+            fi
+            if [ ! -x "/usr/local/opt/llvm/bin/clang" ] || [ ! -x "/usr/local/opt/llvm/bin/ld.lld" ]; then
+              echo "Downloading prebuilt LLVM 19.1.7 macOS X64 (clang + ld.lld)..."
+              curl -fsSL --retry 3 --connect-timeout 30 \
+                https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz \
+                -o /tmp/llvm19.tar.xz
+              mkdir -p /tmp/llvm19
+              tar -xf /tmp/llvm19.tar.xz -C /tmp/llvm19 --strip-components=1
+              ln -sfn /tmp/llvm19 /usr/local/opt/llvm
+            fi
+            ls -la /usr/local/opt/llvm/bin/clang /usr/local/opt/llvm/bin/ld.lld
+
+            if [ ! -s "ios/sandbox/resources/alpine-rootfs.zip" ]; then
+              echo "Fetching prebuilt alpine-rootfs.zip from upstream Chevey339/kelivo v1.3.10 IPA..."
+              curl -fsSL --retry 3 --connect-timeout 30 \
+                https://github.com/Chevey339/kelivo/releases/download/v1.3.10/Kelivo_ios_1.3.10%2B95.ipa \
+                -o /tmp/upstream.ipa
+              ROOTFS_ENTRY="$(unzip -Z1 /tmp/upstream.ipa | grep 'alpine-rootfs\.zip$' | head -n 1)"
+              [ -n "$ROOTFS_ENTRY" ] || { echo "alpine-rootfs.zip not found in upstream IPA"; exit 1; }
+              mkdir -p ios/sandbox/resources
+              unzip -p /tmp/upstream.ipa "$ROOTFS_ENTRY" > ios/sandbox/resources/alpine-rootfs.zip
+              rm -f /tmp/upstream.ipa
+              ls -lh ios/sandbox/resources/alpine-rootfs.zip
+            fi
+
+            # Host-only tools (fakefsify/ish) are only used to build alpine-rootfs.zip and are never bundled into the iOS app.
+            mkdir -p ios/sandbox/build
+            for tool in fakefsify ish; do
+              if [ ! -x "ios/sandbox/build/$tool" ]; then
+                printf '#!/bin/sh\necho "stub %s"\n' "$tool" > "ios/sandbox/build/$tool"
+                chmod +x "ios/sandbox/build/$tool"
+              fi
+            done
+          fi
           ios/sandbox/ensure_artifacts.sh
 
       - name: 🏗️ 构建 iOS (无签名)
