@@ -20,6 +20,12 @@ on:
         default: true
         type: boolean
 
+      ios_runner:
+        description: 'iOS 构建 Runner 标签（默认 macos-26-intel 规避 arm64 拥堵）'
+        required: false
+        default: 'macos-26-intel'
+        type: string
+
       build_mac:
         description: '构建 macOS（Impeller 和 NoImpeller 两种版本）'
         required: false
@@ -157,7 +163,7 @@ jobs:
   ios:
     if: ${{ github.event.inputs.build_ios == 'true' }}
     name: 构建 iOS
-    runs-on: macos-latest
+    runs-on: ${{ github.event.inputs.ios_runner || 'macos-26-intel' }}
     permissions: write-all
 
     steps:
