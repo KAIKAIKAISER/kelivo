@@ -3,6 +3,7 @@ import 'dart:io';
 
 import "../../../support/business_test_harness.dart";
 import 'package:Kelivo/core/providers/assistant_provider.dart';
+import 'package:Kelivo/core/providers/message_favorites_provider.dart';
 import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:Kelivo/core/providers/update_provider.dart';
 import 'package:Kelivo/core/providers/backup_reminder_provider.dart';
@@ -14,6 +15,8 @@ import 'package:Kelivo/features/home/widgets/sidebar_selection_bars.dart';
 import 'package:Kelivo/l10n/app_localizations.dart';
 import 'package:Kelivo/shared/widgets/snackbar.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_flutter/hive_flutter.dart';
@@ -158,19 +161,20 @@ void main() {
   Future<void> pumpDrawer(
     WidgetTester tester,
     ChatService service, {
+    Size viewport = const Size(1200, 900),
     bool desktopTopicsOnly = true,
     bool desktopAssistantsOnly = false,
-    bool globalSearchMode = false,
-    String globalSearchQuery = '',
     Locale locale = const Locale('en'),
     ValueNotifier<Locale>? localeListenable,
     bool showChatListDate = false,
     bool embedded = true,
     bool showBottomBar = false,
+    MessageFavoritesProvider? favorites,
+    FutureOr<void> Function({bool closeDrawer})? onNewConversation,
     FutureOr<void> Function(String id, {bool closeDrawer})?
     onSelectConversation,
   }) async {
-    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.physicalSize = viewport;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -191,10 +195,9 @@ void main() {
             embedded: embedded,
             desktopTopicsOnly: desktopTopicsOnly,
             desktopAssistantsOnly: desktopAssistantsOnly,
-            globalSearchMode: globalSearchMode,
-            globalSearchQuery: globalSearchQuery,
             showBottomBar: showBottomBar,
             onSelectConversation: onSelectConversation,
+            onNewConversation: onNewConversation,
           ),
         ),
       );
@@ -215,6 +218,7 @@ void main() {
             create: (_) => TagProvider(preferences: tagPrefs),
           ),
           ChangeNotifierProvider(create: (_) => UpdateProvider()),
+          if (favorites != null) ChangeNotifierProvider.value(value: favorites),
         ],
         child: localeListenable == null
             ? materialFor(locale)
@@ -237,6 +241,32 @@ void main() {
     }
     await tester.pump(const Duration(milliseconds: 400));
   }
+
+  testWidgets('mobile assistant expansion animates only the list height', (
+    tester,
+  ) async {
+    final service = createService();
+    await tester.runAsync(service.init);
+    await pumpDrawer(
+      tester,
+      service,
+      desktopTopicsOnly: false,
+      viewport: const Size(360, 740),
+    );
+    final context = tester.element(find.byType(SideDrawer));
+    final name =
+        context.read<AssistantProvider>().currentAssistant?.name ?? 'Assistant';
+    await tester.tap(find.text(name).first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 70));
+    final list = find.byKey(const ValueKey('assistants-inline'));
+    final midway = tester.getRect(list);
+    await tester.pumpAndSettle();
+    final expanded = tester.getRect(list);
+    expect(midway.width, expanded.width);
+    expect(midway.left, expanded.left);
+    expect(midway.height, lessThan(expanded.height));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets(
     'entering selection does not recompute sidebar rows or bump revision',
@@ -263,6 +293,165 @@ void main() {
         expect(SideDrawer.debugSidebarRowsComputeCount, computes);
         expect(service.conversationListRevision, revision);
         expect(find.byType(SidebarSelectionHeader), findsOneWidget);
+      });
+    },
+  );
+
+  testWidgets(
+    'deleting topics that hold a starred reply says the star goes with them',
+    (tester) async {
+      await asDesktop(() async {
+        final service = createService();
+        late final String alphaId;
+        late final MessageFavoritesProvider favorites;
+        await tester.runAsync(() async {
+          await service.init();
+          alphaId = (await service.createConversation(title: 'Alpha')).id;
+          await service.createConversation(title: 'Beta');
+          final reply = await service.addMessage(
+            conversationId: alphaId,
+            role: 'assistant',
+            content: 'worth keeping',
+          );
+          favorites = MessageFavoritesProvider(
+            service.chatRepositoryOrNull!.favorites,
+          );
+          await favorites.add(reply.id);
+          while (favorites.count == 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        });
+        addTearDown(favorites.dispose);
+        await pumpDrawer(tester, service, favorites: favorites);
+        final l10n = AppLocalizations.of(
+          tester.element(find.byType(SideDrawer)),
+        )!;
+
+        SideDrawer.debugEnterSelectionMode!(alphaId);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text(l10n.sideDrawerSelectionSelectAll));
+        await tester.pump();
+        await tester.runAsync(() async {
+          await tester.tap(find.text(l10n.sideDrawerSelectionDelete).first);
+          // The confirmation counts saved favorites on the database worker.
+          await favorites.countInConversations([alphaId]);
+        });
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining(l10n.messageFavoritesDeleteNotice(1)),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.widgetWithText(
+              TextButton,
+              l10n.sideDrawerSelectionDelete,
+            ),
+          ),
+        );
+        await tester.pump();
+        for (var i = 0; i < 40 && favorites.count > 0; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump();
+        }
+        await tester.pump(const Duration(milliseconds: 400));
+        AppSnackBarManager().dismissAll();
+        await tester.pumpAndSettle();
+
+        // The star left with its conversation, in the same transaction.
+        expect(favorites.count, 0);
+        expect(service.getConversation(alphaId), isNull);
+      });
+    },
+  );
+
+  Future<void> tapArchive(WidgetTester tester, _TestChatService service) async {
+    final before = service.notifyCount;
+    await tester.tap(find.text('Archive'));
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 40 && service.notifyCount == before; i++) {
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 30)),
+      );
+    }
+    await tester.pumpAndSettle();
+    AppSnackBarManager().dismissAll();
+    await tester.pumpAndSettle();
+    expect(service.notifyCount, before + 1);
+  }
+
+  testWidgets(
+    'the chat menu archives the active chat and opens a new one',
+    (tester) async {
+      final service = createService();
+      await tester.runAsync(() async {
+        await service.init();
+        await service.createConversation(title: 'Alpha');
+      });
+      var opened = 0;
+      final desktop = defaultTargetPlatform == TargetPlatform.macOS;
+      await pumpDrawer(
+        tester,
+        service,
+        desktopTopicsOnly: desktop,
+        viewport: desktop ? const Size(1200, 900) : const Size(360, 740),
+        onNewConversation: ({closeDrawer = true}) {
+          opened++;
+        },
+      );
+      if (desktop) {
+        await tester.tap(find.text('Alpha'), buttons: kSecondaryMouseButton);
+      } else {
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('haptic_feedback'),
+          (_) async => null,
+        );
+        await tester.longPress(find.text('Alpha'));
+      }
+      await tester.pumpAndSettle();
+      await tapArchive(tester, service);
+      expect(opened, 1);
+      expect(service.getArchivedConversations().single.title, 'Alpha');
+      expect(find.text('Alpha'), findsNothing);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.iOS,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  testWidgets(
+    'multi-select archives chats once and leaves the active list intact',
+    (tester) async {
+      await asDesktop(() async {
+        final service = createService();
+        late final String alpha;
+        await tester.runAsync(() async {
+          await service.init();
+          alpha = (await service.createConversation(title: 'Alpha')).id;
+          await service.createConversation(title: 'Beta');
+          await service.createConversation(title: 'Gamma');
+        });
+        await pumpDrawer(tester, service);
+        SideDrawer.debugEnterSelectionMode!(alpha);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Beta'));
+        await tester.pumpAndSettle();
+        await tapArchive(tester, service);
+        expect(
+          service.getArchivedConversations().map((c) => c.title),
+          unorderedEquals(['Alpha', 'Beta']),
+        );
+        expect(find.byType(SidebarSelectionHeader), findsNothing);
+        expect(find.text('Alpha'), findsNothing);
+        expect(find.text('Beta'), findsNothing);
+        expect(find.text('Gamma'), findsOneWidget);
       });
     },
   );

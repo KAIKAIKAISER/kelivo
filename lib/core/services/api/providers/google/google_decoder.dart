@@ -1,11 +1,22 @@
+import '../../../app_control/transcript.dart';
 import 'dart:convert';
 
 import '../../../../../utils/mcp_structured_image.dart';
 import '../../../../models/token_usage.dart';
+import '../../generation/client_tool_guard.dart';
 import '../../stream/sse_event.dart';
 import '../../stream/stream_chunk.dart';
 import '../../stream/stream_chunk_decoder.dart';
 import '../../stream/stream_chunk_ids.dart';
+
+/// Gemini permits a missing args field for a parameterless function.
+/// A truncated candidate cannot establish that the omission was intentional.
+Map<String, dynamic>? googleFunctionArguments(Map call, Object? finishReason) {
+  if (!call.containsKey('args') && finishReason != 'MAX_TOKENS') {
+    return const <String, dynamic>{};
+  }
+  return parseToolArguments(call['args']);
+}
 
 /// One Gemini `functionCall` collected during a generateContent stream.
 class GoogleFunctionCall {
@@ -24,19 +35,6 @@ class GoogleFunctionCall {
   final Map<String, dynamic> args;
   ClientToolResult? result;
   final Map<String, dynamic> part;
-}
-
-/// Buffered inline image the provider must persist to disk.
-class GooglePendingImage {
-  const GooglePendingImage({
-    required this.mimeType,
-    required this.data,
-    this.trailingText = '',
-  });
-
-  final String mimeType;
-  final String data;
-  final String trailingText;
 }
 
 /// `fileData` URI the provider must download before the image can be buffered.
@@ -81,6 +79,7 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
   bool _hasSeenPart = false;
   bool _stopAfterPart = false;
   bool retryMalformedResponse = false;
+  bool invalidToolArguments = false;
   bool streamComplete = false;
 
   final List<GoogleFunctionCall> functionCalls = <GoogleFunctionCall>[];
@@ -91,7 +90,7 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
   final List<Map<String, dynamic>> builtinCitations;
 
   String imageMime = 'image/png';
-  String pendingImageData = '';
+  bool _previousImageComplete = false;
   String pendingImageTrailingText = '';
   bool bufferingInlineImage = false;
 
@@ -103,8 +102,6 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
   bool _imageEnded = false;
   int _syntheticPartIndex = 0;
   bool _closed = false;
-
-  bool get emittedImageEvents => _imageStarted;
 
   bool isClientFunctionCall(String id) =>
       functionCalls.any((call) => call.id == id);
@@ -145,23 +142,20 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
 
   List<StreamChunk> bufferInlineImage(String mime, String data) {
     imageMime = mime.isNotEmpty ? mime : 'image/png';
-    final hasExisting = pendingImageData.isNotEmpty;
-    final prevLooksComplete = hasExisting && pendingImageData.endsWith('=');
+    final hasExisting = bufferingInlineImage;
+    final prevLooksComplete = hasExisting && _previousImageComplete;
     final newFrame = hasExisting && _looksLikeImageStart(data);
-    final replaced = prevLooksComplete || newFrame;
-    if (replaced) {
-      pendingImageData = data;
-    } else {
-      pendingImageData += data;
-    }
+    final isFile = data.startsWith('kelivo-file:');
+    final replaced = isFile || prevLooksComplete || newFrame;
+    _previousImageComplete = isFile || data.endsWith('=');
     bufferingInlineImage = true;
     receivedImage = true;
-    return _imageChunks(replaced: replaced, appended: replaced ? '' : data);
+    return _imageChunks(replaced: replaced, data: data);
   }
 
   /// Text held after a `fileData` URI when the provider failed to download it.
   List<StreamChunk> takeOrphanedTrailingText() {
-    if (bufferingInlineImage || pendingImageData.isNotEmpty) {
+    if (bufferingInlineImage) {
       return const <StreamChunk>[];
     }
     if (pendingImageTrailingText.isEmpty) return const <StreamChunk>[];
@@ -169,19 +163,6 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
     pendingImageTrailingText = '';
     _holdTextForImage = false;
     return <StreamChunk>[TextDelta(id: _ids.text(), text: text)];
-  }
-
-  GooglePendingImage? takeBufferedImage() {
-    if (!bufferingInlineImage || pendingImageData.isEmpty) return null;
-    final image = GooglePendingImage(
-      mimeType: imageMime,
-      data: pendingImageData,
-      trailingText: pendingImageTrailingText,
-    );
-    bufferingInlineImage = false;
-    pendingImageData = '';
-    pendingImageTrailingText = '';
-    return image;
   }
 
   List<StreamChunk> citationChunks() {
@@ -252,6 +233,7 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
     if (um is Map<String, dynamic>) {
       if (!um.containsKey('totalTokenCount') &&
           (um.containsKey('promptTokenCount') ||
+              um.containsKey('toolUsePromptTokenCount') ||
               um.containsKey('candidatesTokenCount') ||
               um.containsKey('thoughtsTokenCount'))) {
         _roundUsageFields.remove('totalTokenCount');
@@ -272,6 +254,8 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
 
     for (final cand in candidates) {
       if (cand is! Map) continue;
+      final fr = cand['finishReason'];
+      if (fr is String && fr.isNotEmpty) finishReason = fr;
       final content = cand['content'];
       if (content is! Map) continue;
       final parts = content['parts'];
@@ -283,14 +267,13 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
         _parsePart(
           p,
           chunks,
+          candidateFinishReason: fr,
           onText: (value) => textDelta += value,
           onReasoning: (value) => reasoningDelta += value,
         );
       }
 
-      final fr = cand['finishReason'];
       if (fr is String && fr.isNotEmpty) {
-        finishReason = fr;
         // Some proxies send empty STOP frames before any parts. Only a new
         // STOP received with or after a part may finish the stream; later
         // parts must not make an earlier empty STOP eligible retroactively.
@@ -324,6 +307,7 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
   void _parsePart(
     Map<dynamic, dynamic> p,
     List<StreamChunk> chunks, {
+    required Object? candidateFinishReason,
     required void Function(String text) onText,
     required void Function(String text) onReasoning,
   }) {
@@ -445,21 +429,19 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
 
     if (fc is Map) {
       final name = (fc['name'] ?? '').toString();
-      var args = const <String, dynamic>{};
-      final rawArgs = fc['args'];
-      if (rawArgs is Map) {
-        args = rawArgs.cast<String, dynamic>();
-      } else if (rawArgs is String && rawArgs.isNotEmpty) {
-        try {
-          args = (jsonDecode(rawArgs) as Map).cast<String, dynamic>();
-        } catch (_) {}
+      // A leading empty STOP from a relay cannot confirm a later call.
+      if (!fc.containsKey('args')) {
+        finishReason = candidateFinishReason?.toString();
+      }
+      final args = googleFunctionArguments(fc, candidateFinishReason);
+      if (args == null) {
+        invalidToolArguments = true;
+        return;
       }
       final apiId = fc['id']?.toString();
       final id = _effectiveToolCallId(apiId, 'call', _syntheticPartIndex++);
 
-      final metadata = <String, dynamic>{
-        'google': <String, dynamic>{'part': rawPart},
-      };
+      final metadata = AppControlTranscript.googleMetadata(rawPart);
       functionCalls.add(
         GoogleFunctionCall(
           id: id,
@@ -479,7 +461,7 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
 
   List<StreamChunk> _imageChunks({
     required bool replaced,
-    required String appended,
+    required String data,
   }) {
     final chunks = <StreamChunk>[];
     _imageId ??= _ids.next('image');
@@ -488,9 +470,9 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
       chunks.add(ImageStart(id: _imageId!, mimeType: imageMime));
     }
     if (replaced) {
-      chunks.add(ImageSnapshot(id: _imageId!, data: pendingImageData));
-    } else if (appended.isNotEmpty) {
-      chunks.add(ImageDelta(id: _imageId!, data: appended));
+      chunks.add(ImageSnapshot(id: _imageId!, data: data));
+    } else if (data.isNotEmpty) {
+      chunks.add(ImageDelta(id: _imageId!, data: data));
     }
     return chunks;
   }
@@ -500,7 +482,12 @@ class GoogleStreamDecoder implements StreamChunkDecoder {
       return const <StreamChunk>[];
     }
     _imageEnded = true;
-    return <StreamChunk>[ImageEnd(_imageId!)];
+    final caption = pendingImageTrailingText;
+    pendingImageTrailingText = '';
+    return <StreamChunk>[
+      ImageEnd(_imageId!),
+      if (caption.isNotEmpty) TextDelta(id: _ids.text(), text: caption),
+    ];
   }
 
   void _rememberImageSig(String key, dynamic value) {
@@ -567,10 +554,16 @@ int? _readGoogleUsageInt(dynamic value) {
 }
 
 TokenUsage googleUsageFromMetadata(Map usageMetadata) {
+  final prompt = _readGoogleUsageInt(usageMetadata['promptTokenCount']);
+  final toolPrompt = _readGoogleUsageInt(
+    usageMetadata['toolUsePromptTokenCount'],
+  );
   final reasoning = _readGoogleUsageInt(usageMetadata['thoughtsTokenCount']);
   final candidates = _readGoogleUsageInt(usageMetadata['candidatesTokenCount']);
   return TokenUsage(
-    promptTokens: _readGoogleUsageInt(usageMetadata['promptTokenCount']),
+    promptTokens: prompt == null && toolPrompt == null
+        ? null
+        : (prompt ?? 0) + (toolPrompt ?? 0),
     completionTokens: candidates == null && reasoning == null
         ? null
         : (candidates ?? 0) + (reasoning ?? 0),

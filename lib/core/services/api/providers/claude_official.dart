@@ -21,7 +21,9 @@ import '../native_input_attachments.dart';
 import '../tool_result_content.dart';
 import '../../model_spec/model_spec_resolver.dart';
 import '../reasoning/reasoning_dialects.dart';
+import '../generation/client_tool_guard.dart';
 import '../generation/tool_loop_runner.dart';
+import '../response_incomplete_exception.dart';
 import '../stream/sse_framing.dart';
 import '../stream/stream_chunk.dart';
 import '../stream/stream_chunk_emit.dart';
@@ -31,6 +33,7 @@ import 'claude/claude_decoder.dart';
 import 'claude/claude_files.dart';
 import 'claude/claude_history.dart';
 import 'claude/claude_thinking_recovery.dart';
+import 'claude/kimi_search.dart';
 
 export 'claude/claude_history.dart'
     show isClaudeSupportedImageMime, claudeToolResultContent;
@@ -56,18 +59,26 @@ Stream<StreamChunk> sendClaudeStream(
 }) async* {
   RequestHistoryContext.current?.format = HistoryWireFormat.claude;
   final upstreamModelId = apiModelId(config, modelId);
+  final oauthTurn = config.oauthProvider == OAuthProvider.claude
+      ? ClaudeOAuthTurn()
+      : null;
   // Endpoint and headers (constant across rounds)
   final base = config.baseUrl.endsWith('/')
       ? config.baseUrl.substring(0, config.baseUrl.length - 1)
       : config.baseUrl;
   final url = Uri.parse(resolveRequestUrl(config));
+  final kimiCode =
+      (url.host == 'api.kimi.com' || url.host == 'api.kimi.ai') &&
+      url.path == '/coding/v1/messages';
 
   final skipRedactedThinkingBlocks = BuiltInToolsHelper.isOpenRouterProvider(
     config,
   );
+  final officialAnthropic = BuiltInToolsHelper.isOfficialAnthropicEndpoint(
+    config,
+  );
   final replayServerToolBlocks =
-      BuiltInToolsHelper.isOfficialAnthropicEndpoint(config) ||
-      BuiltInToolsHelper.isVercelProvider(config);
+      officialAnthropic || BuiltInToolsHelper.isVercelProvider(config);
 
   // Extract system prompt (Anthropic uses top-level `system`)
   String systemPrompt = '';
@@ -94,8 +105,10 @@ Stream<StreamChunk> sendClaudeStream(
   final spec = ModelSpecResolver.instance.spec(config, modelId);
   final canImageInput = spec.input.contains(Modality.image);
   final history = ClaudeHistory(
+    kimiCode: kimiCode,
     replayServerToolBlocks: replayServerToolBlocks,
     skipRedactedThinkingBlocks: skipRedactedThinkingBlocks,
+    requiresThinkingSignature: officialAnthropic,
     reasoningReplay: spec.reasoning.replay,
     skipImageParsing: skipImageParsing,
     canImageInput: canImageInput,
@@ -398,7 +411,9 @@ Stream<StreamChunk> sendClaudeStream(
       }
 
       Future<http.Request> buildRequest(Map<String, dynamic> body) async {
-        final request = http.Request('POST', url);
+        final request = oauthTurn == null
+            ? http.Request('POST', url)
+            : ClaudeMessagesRequest(url, oauthTurn);
         request.headers.addAll(baseHeaders);
         request.body = await RequestImageContext.encodeBody(
           body,
@@ -447,6 +462,7 @@ Stream<StreamChunk> sendClaudeStream(
       if (!stream) {
         final txt = await decodeUtf8Stream(response.stream);
         final obj = jsonDecode(txt) as Map;
+        oauthTurn?.recordReply(response.headers['request-id'], obj['id']);
         finishReason = obj['stop_reason']?.toString();
         // Usage
         try {
@@ -461,8 +477,7 @@ Stream<StreamChunk> sendClaudeStream(
         final content = (obj['content'] as List?) ?? const <dynamic>[];
         final List<Map<String, dynamic>> assistantBlocks =
             <Map<String, dynamic>>[];
-        final Map<String, Map<String, dynamic>> toolUses =
-            <String, Map<String, dynamic>>{}; // id -> {name,args}
+        final toolUses = <String, EmitToolCall>{};
         final roundId = 'round-${streamRound++}';
         for (var index = 0; index < content.length; index++) {
           final it = content[index];
@@ -471,6 +486,11 @@ Stream<StreamChunk> sendClaudeStream(
           final type = (it['type'] ?? '').toString();
           if (type == 'text') {
             final t = (it['text'] ?? '').toString();
+            if (kimiCode &&
+                index + 1 < content.length &&
+                takeKimiSearchStatus(t, content[index + 1])) {
+              continue;
+            }
             if (t.isNotEmpty) {
               assistantBlocks.add({'type': 'text', 'text': t});
               yield* emitDelta(ids: ids, content: t);
@@ -497,11 +517,9 @@ Stream<StreamChunk> sendClaudeStream(
             final name = config.oauthProvider == OAuthProvider.claude
                 ? decodeClaudeOAuthToolName(rawName)
                 : rawName;
-            final args =
-                (it['input'] as Map?)?.cast<String, dynamic>() ??
-                const <String, dynamic>{};
+            final args = requireToolArguments(it['input']);
             if (id.isNotEmpty) {
-              toolUses[id] = {'name': name, 'args': args};
+              toolUses[id] = emitToolCall(id: id, name: name, arguments: args);
               assistantBlocks.add({
                 'type': 'tool_use',
                 'id': id,
@@ -534,6 +552,7 @@ Stream<StreamChunk> sendClaudeStream(
         // sanitising as replayed history; the stored copy stays whole.
         lastAssistantBlocks = history.sanitize(assistantBlocks);
         final decoder = ClaudeStreamDecoder(
+          kimiCode: kimiCode,
           skipRedactedThinkingBlocks: skipRedactedThinkingBlocks,
           serverToolNames: declaredServerToolNames,
           sourceId: roundId,
@@ -543,6 +562,11 @@ Stream<StreamChunk> sendClaudeStream(
         )) {
           yield chunk;
         }
+        // Never persist unanswerable tool_use blocks in the native turn.
+        if (toolUses.isNotEmpty && onToolCall != null) {
+          pendingCalls = toolUses.values.toList();
+          ClientToolGuard.checkBatch(pendingCalls);
+        }
         yield* recordTurn(assistantBlocks);
         if (toolUses.isEmpty) {
           // A hosted tool that ran past the turn limit asks to be resumed,
@@ -551,21 +575,12 @@ Stream<StreamChunk> sendClaudeStream(
               allTools.isNotEmpty &&
               (obj['stop_reason'] ?? '').toString() == 'pause_turn';
         }
-        if (toolUses.isNotEmpty && onToolCall != null) {
-          pendingCalls = [
-            for (final e in toolUses.entries)
-              emitToolCall(
-                id: e.key,
-                name: (e.value['name'] ?? '').toString(),
-                arguments: (e.value['args'] as Map<String, dynamic>),
-              ),
-          ];
-        }
         return;
       }
 
       final sse = response.stream.transform(utf8.decoder);
       final decoder = ClaudeStreamDecoder(
+        kimiCode: kimiCode,
         decodeToolName: config.oauthProvider == OAuthProvider.claude
             ? decodeClaudeOAuthToolName
             : null,
@@ -575,6 +590,52 @@ Stream<StreamChunk> sendClaudeStream(
         sourceId: 'round-${streamRound++}',
       );
       final executedToolIds = <String>{};
+      // Tools run alongside the stream too, look-only ones together.
+      final toolRound = onToolCall == null ? null : ClientToolRound(onToolCall);
+      Stream<StreamChunk> reportToolResults(
+        Iterable<ExecutedClientTool> executed,
+      ) async* {
+        for (final item in executed) {
+          await for (final resultChunk in emitExecutedClientTool(
+            item,
+            usage: decoder.usage,
+            totalTokens: decoder.usage?.totalTokens ?? 0,
+          )) {
+            if (resultChunk is ToolCallResult) {
+              decoder.recordToolResult(
+                item.call.id,
+                ClientToolResult(
+                  (resultChunk.output ?? '').toString(),
+                  metadata: resultChunk.metadata,
+                ),
+              );
+            }
+            yield resultChunk;
+          }
+        }
+      }
+
+      void startClientTool(StreamChunk chunk) {
+        if (chunk is ToolCallEnd &&
+            decoder.isClientTool(chunk.id) &&
+            toolRound != null &&
+            executedToolIds.add(chunk.id)) {
+          final tool = decoder.clientTools[chunk.id]!;
+          final arguments = tool.decodedArguments;
+          if (arguments == null) {
+            toolRound.interrupt(ToolCallInterruption.invalidArguments());
+            return;
+          }
+          final call = emitToolCall(
+            id: tool.id,
+            name: tool.name,
+            arguments: arguments,
+          );
+          toolRound.add(call);
+          pendingCalls.add(call);
+        }
+      }
+
       // Downloads run alongside the stream: awaiting one here would leave the
       // SSE events unread, and the text after the tool frozen, for as long as
       // the file takes.
@@ -582,7 +643,13 @@ Stream<StreamChunk> sendClaudeStream(
       var streamCompleted = false;
 
       try {
-        await for (final event in parseSseEventStrings(sse)) {
+        final events = parseSseEventStrings(sse);
+        await for (final event in toolRound?.alongside(events) ?? events) {
+          if (event == null) {
+            // A tool finished while the server had nothing to say.
+            yield* reportToolResults(toolRound!.takeFinished());
+            continue;
+          }
           throwIfInBandStreamError(event.data);
           final decoded = decoder.accept(event);
           for (final chunk in decoded.chunks) {
@@ -603,40 +670,31 @@ Stream<StreamChunk> sendClaudeStream(
                 );
               }
             }
-            if (chunk is ToolCallEnd &&
-                decoder.isClientTool(chunk.id) &&
-                onToolCall != null &&
-                executedToolIds.add(chunk.id)) {
-              final tool = decoder.clientTools[chunk.id]!;
-              final args = tool.decodedArguments;
-              final call = emitToolCall(
-                id: tool.id,
-                name: tool.name,
-                arguments: args,
-              );
-              await for (final resultChunk in executeClientTools(
-                calls: [call],
-                onToolCall: onToolCall,
-                usage: decoder.usage,
-                totalTokens: decoder.usage?.totalTokens ?? 0,
-              )) {
-                if (resultChunk is ToolCallResult) {
-                  decoder.recordToolResult(
-                    tool.id,
-                    ClientToolResult(
-                      (resultChunk.output ?? '').toString(),
-                      metadata: resultChunk.metadata,
-                    ),
-                  );
-                }
-                yield resultChunk;
-              }
-            }
+            startClientTool(chunk);
+          }
+          if (toolRound != null) {
+            yield* reportToolResults(toolRound.takeFinished());
           }
           if (decoded.completed) break;
         }
+        // Some relays never close a tool block; the decoder ends those calls
+        // here, and they run like any other.
+        if (toolRound?.interrupted != true) {
+          for (final chunk in decoder.onClosed()) {
+            yield chunk;
+            startClientTool(chunk);
+            if (toolRound?.interrupted == true) break;
+          }
+        }
+        if (toolRound != null) {
+          await for (final item in toolRound.finish()) {
+            yield* reportToolResults([item]);
+          }
+        }
         streamCompleted = true;
       } finally {
+        // A reply that failed or was cancelled starts no tool still waiting.
+        toolRound?.close();
         // A turn that stops here — cancelled, or on an in-band error — still
         // sees its downloads out rather than closing the client under them;
         // what they wrote has no message to go to, so it is removed again.
@@ -647,15 +705,13 @@ Stream<StreamChunk> sendClaudeStream(
           }
         }
       }
-      for (final chunk in decoder.onClosed()) {
-        yield chunk;
-      }
       for (final download in downloads) {
         final file = await download;
         if (file != null) yield file;
       }
 
       final usage = decoder.usage;
+      oauthTurn?.recordReply(response.headers['request-id'], decoder.messageId);
       final assistantBlocks = decoder.assistantBlocks;
       finishReason = decoder.lastStopReason;
       final toolResultsContent = decoder.toolResults;
@@ -672,25 +728,8 @@ Stream<StreamChunk> sendClaudeStream(
         return;
       }
 
-      pendingCalls = [
-        for (final tool in decoder.clientTools.values)
-          emitToolCall(
-            id: tool.id,
-            name: tool.name,
-            arguments: tool.decodedArguments,
-          ),
-      ];
       for (final tool in decoder.clientTools.values) {
-        var res = toolResultsContent[tool.id];
-        if (res == null && onToolCall != null) {
-          res = ClientToolResult.fromHandler(
-            await onToolCall(
-              tool.name,
-              tool.decodedArguments,
-              toolCallId: tool.id,
-            ),
-          );
-        }
+        final res = toolResultsContent[tool.id];
         lastStreamResults.add({
           'type': 'tool_result',
           'tool_use_id': tool.id,
@@ -705,7 +744,7 @@ Stream<StreamChunk> sendClaudeStream(
       }
     },
     takeCalls: () => pendingCalls,
-    continueWithoutCalls: () => pauseTurn,
+    continueWithoutCalls: () => pauseTurn && lastAssistantBlocks.isNotEmpty,
     executeAfterRound: !stream,
     emitCalls: !stream,
     onToolCall: onToolCall,

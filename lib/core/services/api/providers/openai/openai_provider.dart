@@ -1,11 +1,14 @@
+import '../../../network/inline_response.dart';
 import '../../../network/provider_http_exception.dart';
 import '../../../../models/image_context.dart';
 import 'responses_request.dart';
+import 'responses_media.dart';
+import 'responses_image_payload.dart';
 import '../../native_compaction_context.dart';
 import '../../request_history_context.dart';
-import '../../request_image_context.dart';
+import '../../request_token_estimate.dart';
+import '../../response_incomplete_exception.dart';
 import '../../../custom_request_merger.dart';
-import '../../../../models/provider_oauth.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -15,6 +18,7 @@ import 'package:http/http.dart' as http;
 
 import '../../../../models/model_spec.dart';
 import '../../../../models/token_usage.dart';
+import '../../../../utils/token_estimator.dart';
 import '../../../../providers/model_provider.dart';
 import '../../../../providers/settings_provider.dart';
 import '../../../../utils/provider_url.dart';
@@ -28,6 +32,7 @@ import '../../generation/tool_loop_runner.dart';
 import '../../kimi_formula_search.dart';
 import '../../reasoning/reasoning_dialects.dart';
 import '../../stream/sse_framing.dart';
+import '../../stream/sse_decode_loop.dart';
 import '../../stream/stream_chunk.dart';
 import '../../stream/stream_chunk_emit.dart';
 import '../../stream/stream_chunk_ids.dart';
@@ -161,6 +166,19 @@ Stream<StreamChunk> sendOpenAIStream(
       ? resolveToolCall
       : null;
 
+  final baseRequest = http.Request('POST', url);
+  final headers = customHeaders(
+    config,
+    modelId,
+    baseHeaders: <String, String>{
+      'Authorization': 'Bearer ${apiKeyForRequest(config, modelId)}',
+      'Content-Type': 'application/json',
+      'Accept': stream ? 'text/event-stream' : 'application/json',
+    },
+    assistantHeaders: extraHeaders,
+  );
+  baseRequest.headers.addAll(headers);
+  ResponsesMediaInput? media;
   Map<String, dynamic> body;
   // Keep initial Responses request context so we can perform follow-up requests when tools are called
   List<Map<String, dynamic>> responsesInitialInput =
@@ -176,11 +194,22 @@ Stream<StreamChunk> sendOpenAIStream(
       ? HistoryWireFormat.responses
       : HistoryWireFormat.chatCompletions;
   if (config.useResponseApi == true) {
+    media = ResponsesMediaInput(
+      files: ResponsesFiles(
+        client,
+        baseRequest.headers,
+        config.id,
+        conversationId,
+      ),
+      overrides: extraBodyCfg,
+      tools: tools,
+    );
     body = await buildOpenAIResponsesBody(
       config,
       modelId,
       messages,
       tools: tools,
+      media: media,
       userImagePaths: userImagePaths,
       configuredBuiltInTools: configuredBuiltInTools,
       stream: stream,
@@ -246,18 +275,6 @@ Stream<StreamChunk> sendOpenAIStream(
     setMaxTokens(body);
   }
 
-  final request = http.Request('POST', url);
-  final headers = customHeaders(
-    config,
-    modelId,
-    baseHeaders: <String, String>{
-      'Authorization': 'Bearer ${apiKeyForRequest(config, modelId)}',
-      'Content-Type': 'application/json',
-      'Accept': stream ? 'text/event-stream' : 'application/json',
-    },
-    assistantHeaders: extraHeaders,
-  );
-  request.headers.addAll(headers);
   maybeAddStreamingUsageOptions(body, stream: stream, config: config);
   if (config.useResponseApi != true) {
     formulaToolNames.addAll(
@@ -269,6 +286,7 @@ Stream<StreamChunk> sendOpenAIStream(
     config: config,
     spec: spec,
     reasoning: reasoning,
+    protectResponsesMedia: media?.hasMedia == true,
     transport: config.useResponseApi == true
         ? ReasoningTransport.responses
         : ReasoningTransport.chatCompletions,
@@ -276,6 +294,7 @@ Stream<StreamChunk> sendOpenAIStream(
   // Custom body keys go last so they win over the reasoning dialect.
   validateNativeCompactionOverrides(body, extraBodyCfg);
   CustomRequestMerger.applyBody(body, extraBodyCfg);
+  media?.restoreVideoTool(body);
   applyServiceTier(body, config, serviceTier);
   if (promptCacheKey != null) {
     body.putIfAbsent('prompt_cache_key', () => promptCacheKey);
@@ -292,22 +311,43 @@ Stream<StreamChunk> sendOpenAIStream(
       configuredTools: configuredBuiltInTools,
     );
   }
-  request.body = await RequestImageContext.encodeBody(body);
+  final (request, grokTools) = await prepareOpenAIRequest(
+    baseRequest,
+    body,
+    config,
+    media,
+  );
 
   final response = await client.send(request);
   if (response.statusCode < 200 || response.statusCode >= 300) {
     final errorBody = await response.stream.bytesToString();
+    media?.files?.discardRejected(errorBody);
     throw ProviderHttpException(response, errorBody);
   }
 
+  // Only estimate missing provider usage. The wire projection excludes image
+  // bytes, and a large request is counted off the UI isolate.
+  Future<int> estimateTotal(int outputBytes) => estimateSentRequestTotal(
+    request.bodyBytes,
+    ProviderKind.openai,
+    outputBytes,
+    projection: media?.tokenProjection,
+  );
+
   // Non-streaming path: parse one-shot JSON and optionally follow tool calls.
   if (!stream) {
-    final txt = await decodeUtf8Stream(response.stream);
+    final dynamic obj;
     try {
-      final obj = jsonDecode(txt);
+      obj = await decodeInlineResponseJson(response.stream);
+    } on InlineResponseTooLarge {
+      rethrow;
+    } on FormatException catch (error) {
+      throw HttpException('Invalid JSON: $error');
+    }
+    try {
       // Responses API non-stream
       if (config.useResponseApi == true) {
-        final incomplete = throwIfInBandStreamError(txt, deferIncomplete: true);
+        final incomplete = checkInBandResponseError(obj, deferIncomplete: true);
         for (final chunk
             in ResponsesStreamDecoder(sourceId: 'finish').decodeSearchResults(
               obj['response'] is Map ? obj['response'] as Map : obj as Map,
@@ -396,9 +436,23 @@ Stream<StreamChunk> sendOpenAIStream(
             for (final item in rawOutput.whereType<Map>())
               item.cast<String, dynamic>(),
         ];
-        final calls = responsesCallsFromOutput(outputItems);
-        yield responsesRecorder.record(outputItems, calls);
-        if (calls.isNotEmpty && effectiveOnToolCall != null) {
+        final List<EmitToolCall> calls;
+        try {
+          calls = responsesCallsFromOutput(outputItems);
+        } on ToolCallInterruption {
+          yield* emitDelta(
+            ids: ids,
+            content: outText,
+            reasoning: reasoningText,
+            usage: usage,
+          );
+          rethrow;
+        }
+        final storedOutput = await storeResponsesOutput(outputItems);
+        yield responsesRecorder.record(storedOutput, calls);
+        if (calls.isNotEmpty &&
+            effectiveOnToolCall != null &&
+            media?.hasVideo != true) {
           yield* emitDelta(
             ids: ids,
             content: outText,
@@ -414,7 +468,7 @@ Stream<StreamChunk> sendOpenAIStream(
             url: url,
             spec: spec,
             initialInput: responsesInitialInput,
-            firstOutputItems: outputItems,
+            firstOutputItems: storedOutput,
             initialCalls: calls,
             responsesToolsSpec: responsesToolsSpec,
             responsesInstructions: responsesInstructions,
@@ -430,8 +484,9 @@ Stream<StreamChunk> sendOpenAIStream(
             reasoning: reasoning,
             initialUsage: usage,
             streamRound: 1,
-            approxPromptTokens: (jsonEncode(messages).length / 4).round(),
-            approxCompletionChars: outText.length,
+            initialRequest: request,
+            media: media,
+            approxCompletionBytes: utf8ByteLength(outText),
             stream: false,
             retryRound: retryRound,
           );
@@ -443,7 +498,9 @@ Stream<StreamChunk> sendOpenAIStream(
           reasoning: reasoningText.isEmpty ? null : reasoningText,
           finishReason: responsesFinishReason(obj as Map),
           usage: usage,
-          totalTokens: usage?.totalTokens ?? 0,
+          totalTokens:
+              usage?.totalTokens ??
+              await estimateTotal(utf8ByteLength(outText)),
         );
         return;
       }
@@ -455,21 +512,24 @@ Stream<StreamChunk> sendOpenAIStream(
       final firstUsage = openaiUsageFromObj(lastObj);
       final firstChoice = openaiFirstChoice(lastObj);
       if (firstChoice == null) {
+        final text = (lastObj['output_text'] ?? '').toString();
         yield* emitDone(
           ids: StreamChunkIds('finish'),
-          content: (lastObj['output_text'] ?? '').toString(),
+          content: text,
           usage: firstUsage,
-          totalTokens: firstUsage?.totalTokens ?? 0,
+          totalTokens:
+              firstUsage?.totalTokens ??
+              await estimateTotal(utf8ByteLength(text)),
           finishReason: (lastObj['finish_reason'] ?? '').toString().isEmpty
               ? null
               : lastObj['finish_reason'].toString(),
         );
         return;
       }
-      final firstCalls = openaiCallsFromCompletionMessage(
-        (firstChoice['message'] as Map?)?.cast<String, dynamic>(),
-      );
-      if (firstCalls.isNotEmpty && effectiveOnToolCall != null) {
+      final firstCalls = openaiFirstChoiceMessage(lastObj)?['tool_calls'];
+      if (firstCalls is List &&
+          firstCalls.isNotEmpty &&
+          effectiveOnToolCall != null) {
         yield* runOpenAIChatCompletionsNonStreamToolFollowUps(
           client: client,
           config: config,
@@ -479,8 +539,8 @@ Stream<StreamChunk> sendOpenAIStream(
           spec: spec,
           messages: messages,
           requestBody: body,
+          initialRequest: request,
           firstObj: lastObj,
-          initialCalls: firstCalls,
           onToolCall: effectiveOnToolCall,
           userImagePaths: userImagePaths,
           canImageInput: canImageInput,
@@ -512,7 +572,9 @@ Stream<StreamChunk> sendOpenAIStream(
           firstMessage?['reasoning_details'],
         ),
         usage: firstUsage,
-        totalTokens: firstUsage?.totalTokens ?? 0,
+        totalTokens:
+            firstUsage?.totalTokens ??
+            await estimateTotal(utf8ByteLength(visible.content)),
         finishReason: (firstChoice['finish_reason'] ?? '').toString().isEmpty
             ? null
             : firstChoice['finish_reason'].toString(),
@@ -520,7 +582,8 @@ Stream<StreamChunk> sendOpenAIStream(
       return;
     } on ImageContextBudgetException {
       rethrow;
-    } on HttpException {
+    } on HttpException catch (error) {
+      media?.files?.discardRejected(error.message);
       rethrow;
     } catch (e) {
       throw HttpException('Invalid JSON: $e');
@@ -531,31 +594,15 @@ Stream<StreamChunk> sendOpenAIStream(
   final sse = response.stream.transform(utf8.decoder);
   int totalTokens = 0;
   TokenUsage? usage;
-  // Fallback approx token calculation when provider doesn't include usage
-  int approxTokensFromChars(int chars) => (chars / 4).round();
-  final int approxPromptChars = messages.fold<int>(
-    0,
-    (acc, m) => acc + ((m['content'] ?? '').toString().length),
-  );
-  final int approxPromptTokens = approxTokensFromChars(approxPromptChars);
-  int approxCompletionChars = 0;
-  String reasoningBuffer = '';
-  String assistantContentBuffer = '';
+  int approxCompletionBytes = 0;
 
   // Track potential tool calls (OpenAI Chat Completions)
   final Map<int, Map<String, dynamic>> toolAcc =
       <int, Map<String, dynamic>>{}; // index -> {id,name,args,extra_content?}
-  // Track potential tool calls (OpenAI Responses API)
-  final Map<String, Map<String, String>> toolAccResp =
-      <String, Map<String, String>>{}; // id/name -> {name,args}
-  // Responses API: track by output_index to capture call_id reliably
-  final Map<int, Map<String, String>> respToolCallsByIndex =
-      <int, Map<String, String>>{}; // index -> {call_id,name,args,series_id}
-  List<Map<String, dynamic>> lastResponseOutputItems =
-      const <Map<String, dynamic>>[];
   var streamRound = 0;
   final responsesDecoder = config.useResponseApi == true
       ? ResponsesStreamDecoder(
+          grokTools: effectiveOnToolCall == null ? null : grokTools,
           initialUsage: usage,
           sourceId: 'round-${streamRound++}',
         )
@@ -563,6 +610,7 @@ Stream<StreamChunk> sendOpenAIStream(
   final chatDecoder = config.useResponseApi == true
       ? null
       : ChatCompletionsStreamDecoder(
+          retainAssistantContent: false,
           wantsImageOutput: wantsImageOutput,
           needsReasoningEcho: needsReasoningEcho,
           allowReasoningSnapshots: reasoningDetailsAllowSnapshots,
@@ -570,74 +618,56 @@ Stream<StreamChunk> sendOpenAIStream(
           sourceId: 'round-${streamRound++}',
         );
 
-  try {
-    await for (final event in parseSseEventStrings(
-      sse,
-      recoverAdjacentJsonDataRecords: config.useResponseApi != true,
-    )) {
-    final data = event.data;
-    final incomplete = data.isNotEmpty && data != '[DONE]'
-        ? throwIfInBandStreamError(
-            data,
-            deferIncomplete: config.useResponseApi == true,
-          )
-        : null;
+  if (chatDecoder != null) {
+    final chunks = decodeSseEvents(
+      parseSseEventStrings(sse, recoverAdjacentJsonDataRecords: true),
+      chatDecoder,
+    );
+    final decoded = effectiveOnToolCall == null
+        ? chunks
+        : chatDecoder.captureToolReplay(chunks);
+    await for (final chunk in decoded) {
+      yield chunk;
+    }
+    toolAcc.addAll(chatDecoder.toolCalls);
+    usage = chatDecoder.usage ?? usage;
+    if (usage != null) totalTokens = usage.totalTokens;
+    approxCompletionBytes = chatDecoder.completionSize.bytes;
+  } else {
+    final decoder = responsesDecoder!;
     try {
-      if (config.useResponseApi == true) {
-        final decoder = responsesDecoder!;
-        final decoded = decoder.accept(event);
-        for (final chunk in decoded.chunks) {
-          yield chunk;
+      await for (final event in parseSseEventStrings(sse)) {
+        final data = event.data;
+        try {
+          final incomplete = data.isNotEmpty && data != '[DONE]'
+              ? throwIfInBandStreamError(data, deferIncomplete: true)
+              : null;
+          final decoded = await decoder.acceptForReplay(event);
+          for (final chunk in decoded.chunks) {
+            yield chunk;
+          }
+          if (incomplete != null) throw incomplete;
+          if (!decoded.completed) continue;
+        } on HttpException catch (error) {
+          media?.files?.discardRejected(error.message);
+          rethrow;
         }
-        if (incomplete != null) throw incomplete;
-        if (!decoded.completed) continue;
         for (final chunk in decoder.onClosed()) {
           yield chunk;
         }
 
         usage = decoder.usage ?? usage;
         totalTokens = usage?.totalTokens ?? totalTokens;
-        approxCompletionChars = decoder.approxCompletionChars;
-        lastResponseOutputItems = decoder.outputItems;
-        respToolCallsByIndex
-          ..clear()
-          ..addAll({
-            for (final call in decoder.takeFunctionCalls())
-              call.index: call.toIndexFields(),
-          });
-        final recordedCalls = responsesCallsFromIndexMap(respToolCallsByIndex);
+        approxCompletionBytes = decoder.completionSize.bytes;
+        final lastResponseOutputItems = decoder.outputItems;
+        final recordedCalls = responsesCallsFromIndexMap({
+          for (final call in decoder.takeFunctionCalls())
+            call.index: call.toIndexFields(),
+        });
         yield responsesRecorder.record(
-          withResponsesFunctionCallItems(
-            lastResponseOutputItems,
-            recordedCalls,
-          ),
+          withResponsesFunctionCallItems(lastResponseOutputItems, recordedCalls),
           recordedCalls,
         );
-        if (!decoder.emittedImageEvents) {
-          var fallbackCount = 0;
-          for (final image in decoder.takeImages()) {
-            if (image.base64.isEmpty) continue;
-            final mdImg = await saveResponsesImageGenerationMarkdown(
-              image.base64,
-              outputFormat: image.outputFormat,
-            );
-            if (mdImg.isEmpty) continue;
-            fallbackCount++;
-            yield* emitDelta(
-              ids: StreamChunkIds('round-0'),
-              content: mdImg,
-              usage: usage,
-              totalTokens: totalTokens,
-            );
-          }
-          if (fallbackCount > 0) {
-            logImageFallback(
-              provider: config.id,
-              model: modelId,
-              reason: 'responses_decoder_missed_image count=$fallbackCount',
-            );
-          }
-        }
         if (!decoder.emittedCitationEvents && decoder.citations.isNotEmpty) {
           yield ServerToolStart(id: 'builtin_search', toolName: 'search_web');
           yield ServerToolEnd(
@@ -646,32 +676,9 @@ Stream<StreamChunk> sendOpenAIStream(
           );
         }
         // Responses tool calling follow-up handling
-        final bool hasRespCalls =
-            respToolCallsByIndex.isNotEmpty || toolAccResp.isNotEmpty;
-        if (effectiveOnToolCall != null && hasRespCalls) {
-          final callInfos = respToolCallsByIndex.isNotEmpty
-              ? responsesCallsFromIndexMap(respToolCallsByIndex)
-              : [
-                  for (final entry
-                      in toolAccResp.entries.toList().asMap().entries)
-                    emitToolCall(
-                      id: effectiveToolCallId(
-                        entry.value.key,
-                        'call',
-                        entry.key,
-                      ),
-                      name: (entry.value.value['name'] ?? '').toString(),
-                      arguments: () {
-                        try {
-                          return (jsonDecode(entry.value.value['args'] ?? '{}')
-                                  as Map)
-                              .cast<String, dynamic>();
-                        } catch (_) {
-                          return <String, dynamic>{};
-                        }
-                      }(),
-                    ),
-                ];
+        if (effectiveOnToolCall != null &&
+            recordedCalls.isNotEmpty &&
+            media?.hasVideo != true) {
           yield* runOpenAIResponsesToolFollowUps(
             recorder: responsesRecorder,
             client: client,
@@ -682,7 +689,7 @@ Stream<StreamChunk> sendOpenAIStream(
             spec: spec,
             initialInput: responsesInitialInput,
             firstOutputItems: lastResponseOutputItems,
-            initialCalls: callInfos,
+            initialCalls: recordedCalls,
             responsesToolsSpec: responsesToolsSpec,
             responsesInstructions: responsesInstructions,
             responsesIncludeParam: responsesIncludeParam,
@@ -697,157 +704,121 @@ Stream<StreamChunk> sendOpenAIStream(
             reasoning: reasoning,
             initialUsage: usage,
             streamRound: streamRound,
-            approxPromptTokens: approxPromptTokens,
-            approxCompletionChars: approxCompletionChars,
+            initialRequest: request,
+            media: media,
+            approxCompletionBytes: approxCompletionBytes,
             retryRound: retryRound,
           );
           return;
         }
 
-        final approxTotal =
-            approxPromptTokens + approxTokensFromChars(approxCompletionChars);
         yield* emitDone(
           ids: StreamChunkIds('finish'),
           finishReason: decoder.finishReason,
           usage: usage,
-          totalTokens: usage?.totalTokens ?? approxTotal,
+          totalTokens:
+              usage?.totalTokens ?? await estimateTotal(approxCompletionBytes),
         );
         return;
-      } else {
-        final decoder = chatDecoder!;
-        final decoded = decoder.accept(event);
-        for (final chunk in decoded.chunks) {
-          yield chunk;
-        }
-        toolAcc
-          ..clear()
-          ..addAll(decoder.toolCalls);
-        usage = decoder.usage ?? usage;
-        if (usage != null) totalTokens = usage.totalTokens;
-        approxCompletionChars = decoder.approxCompletionChars;
-        reasoningBuffer = decoder.reasoningEcho;
-        assistantContentBuffer = decoder.assistantContent;
-        // Usage can arrive after finish_reason, including tool_calls. Drain
-        // through [DONE] or EOF before starting the next API request.
-        if (data == '[DONE]') break;
       }
-    } on ImageContextBudgetException {
-      rethrow;
-    } on ProviderOAuthException {
-      rethrow;
-    } on HttpException {
-      // In-band error frames raised inside this block (follow-up tool-call
-      // streams call throwIfInBandStreamError in here) and failed follow-up
-      // requests must surface as stream errors; swallowing them would let
-      // the no-[DONE] fallback below persist truncated output as a normal
-      // completion.
-      rethrow;
-    } catch (e) {
-      // Skip malformed JSON
+    } catch (streamError) {
+      if (streamError is ImageContextBudgetException ||
+          streamError is ResponseIncompleteException ||
+          decoder.responseId == null ||
+          decoder.completed) {
+        rethrow;
+      }
+      debugPrint(
+        '[ResponsesStream] Initial stream interrupted ($streamError), attempting resume...',
+      );
     }
-  }
-  } catch (streamError) {
-    if (config.useResponseApi != true ||
-        responsesDecoder == null ||
-        responsesDecoder.responseId == null ||
-        responsesDecoder.completed) {
-      rethrow;
-    }
-    debugPrint('[ResponsesStream] Initial stream interrupted ($streamError), attempting resume...');
-  }
-  if (config.useResponseApi == true &&
-      responsesDecoder != null &&
-      responsesDecoder.responseId != null &&
-      !responsesDecoder.completed) {
-    const maxRetries = 3;
-    var consecutiveFailures = 0;
-    while (!responsesDecoder.completed && consecutiveFailures < maxRetries) {
-      final beforeSeq = responsesDecoder.lastSequenceNumber;
-      try {
-        await Future.delayed(Duration(milliseconds: 500 * (consecutiveFailures + 1)));
-        final resumeStream = resumeOpenAIResponsesStream(
+    if (decoder.responseId != null && !decoder.completed) {
+      const maxRetries = 3;
+      var consecutiveFailures = 0;
+      while (!decoder.completed && consecutiveFailures < maxRetries) {
+        final beforeSeq = decoder.lastSequenceNumber;
+        try {
+          await Future.delayed(
+            Duration(milliseconds: 500 * (consecutiveFailures + 1)),
+          );
+          final resumeStream = resumeOpenAIResponsesStream(
+            client: client,
+            config: config,
+            modelId: modelId,
+            url: url,
+            responseId: decoder.responseId!,
+            decoder: decoder,
+            startingAfter: decoder.lastSequenceNumber,
+            extraHeaders: extraHeaders,
+          );
+          await for (final chunk in resumeStream) {
+            yield chunk;
+          }
+          if (decoder.completed) {
+            break;
+          }
+          if (decoder.lastSequenceNumber != beforeSeq) {
+            consecutiveFailures = 0;
+          } else {
+            consecutiveFailures++;
+          }
+        } catch (retryError) {
+          consecutiveFailures++;
+          debugPrint(
+            '[ResponsesStream] Auto-resume attempt $consecutiveFailures failed: $retryError',
+          );
+        }
+      }
+      if (!decoder.completed) {
+        final statusObj = await fetchOpenAIResponseStatus(
           client: client,
           config: config,
           modelId: modelId,
           url: url,
-          responseId: responsesDecoder.responseId!,
-          decoder: responsesDecoder,
-          startingAfter: responsesDecoder.lastSequenceNumber,
+          responseId: decoder.responseId!,
           extraHeaders: extraHeaders,
         );
-        await for (final chunk in resumeStream) {
-          yield chunk;
-        }
-        if (responsesDecoder.completed) {
-          break;
-        }
-        if (responsesDecoder.lastSequenceNumber != beforeSeq) {
-          consecutiveFailures = 0;
+        final respObj = statusObj?['response'] is Map
+            ? statusObj!['response'] as Map
+            : statusObj;
+        if (respObj != null && respObj['status'] == 'completed') {
+          final fullText = extractResponsesOutputText(respObj);
+          final emittedSoFar = decoder.emittedTextChars;
+          if (fullText.isNotEmpty && fullText.length > emittedSoFar) {
+            final remaining = fullText.substring(emittedSoFar);
+            yield* emitDelta(
+              ids: StreamChunkIds('round-0'),
+              content: remaining,
+              usage: decoder.usage,
+            );
+            decoder.emittedTextChars = fullText.length;
+            decoder.completionSize.add(remaining);
+          }
+          decoder.finishReason =
+              responsesFinishReason(respObj) ?? 'completed';
+          decoder.completed = true;
         } else {
-          consecutiveFailures++;
-        }
-      } catch (retryError) {
-        consecutiveFailures++;
-        debugPrint('[ResponsesStream] Auto-resume attempt $consecutiveFailures failed: $retryError');
-      }
-    }
-    if (!responsesDecoder.completed) {
-      final statusObj = await fetchOpenAIResponseStatus(
-        client: client,
-        config: config,
-        modelId: modelId,
-        url: url,
-        responseId: responsesDecoder.responseId!,
-        extraHeaders: extraHeaders,
-      );
-      final respObj = statusObj?['response'] is Map
-          ? statusObj!['response'] as Map
-          : statusObj;
-      if (respObj != null && respObj['status'] == 'completed') {
-        final fullText = extractResponsesOutputText(respObj);
-        final emittedSoFar = responsesDecoder.approxCompletionChars;
-        if (fullText.isNotEmpty && fullText.length > emittedSoFar) {
-          final remaining = fullText.substring(emittedSoFar);
-          yield* emitDelta(
-            ids: StreamChunkIds('round-0'),
-            content: remaining,
-            usage: responsesDecoder.usage,
+          throw HttpException(
+            'Background response ${decoder.responseId} interrupted before completion',
           );
-          responsesDecoder.approxCompletionChars = fullText.length;
         }
-        responsesDecoder.finishReason =
-            responsesFinishReason(respObj) ?? 'completed';
-        responsesDecoder.completed = true;
-      } else {
-        throw HttpException(
-          'Background response ${responsesDecoder.responseId} interrupted before completion',
-        );
       }
     }
   }
 
   // Close the first request after [DONE] or EOF, then continue client tools.
-  for (final chunk in chatDecoder?.onClosed() ?? const <StreamChunk>[]) {
-    yield chunk;
-  }
   for (final chunk in responsesDecoder?.onClosed() ?? const <StreamChunk>[]) {
     yield chunk;
   }
   if (responsesDecoder != null) {
     usage = responsesDecoder.usage ?? usage;
-    approxCompletionChars = responsesDecoder.approxCompletionChars;
+    approxCompletionBytes = responsesDecoder.completionSize.bytes;
     final output = responsesDecoder.outputItems;
     if (output.isNotEmpty) {
       // EOF can follow complete output_item.done events without a terminal
       // response event. Retain those native items, but do not synthesize or
       // execute function calls whose response never completed.
-      yield responsesRecorder.record(
-        output,
-        responsesCallsFromIndexMap({
-          for (final call in responsesDecoder.takeFunctionCalls())
-            call.index: call.toIndexFields(),
-        }),
-      );
+      yield responsesRecorder.record(output, const []);
     }
   }
   if (chatDecoder != null &&
@@ -862,8 +833,8 @@ Stream<StreamChunk> sendOpenAIStream(
       spec: spec,
       messages: messages,
       firstToolAcc: toolAcc,
-      firstAssistantContent: assistantContentBuffer,
-      firstReasoning: reasoningBuffer,
+      firstAssistantContent: chatDecoder.assistantContent,
+      firstReasoning: chatDecoder.reasoningEcho,
       firstReasoningDetails: chatDecoder.reasoningDetails,
       onToolCall: effectiveOnToolCall,
       userImagePaths: userImagePaths,
@@ -885,16 +856,15 @@ Stream<StreamChunk> sendOpenAIStream(
       applyMaxTokens: setMaxTokens,
       initialUsage: usage,
       streamRound: streamRound,
-      approxPromptTokens: approxPromptTokens,
-      approxCompletionChars: approxCompletionChars,
+      initialRequest: request,
+      approxCompletionBytes: approxCompletionBytes,
       includeReasoningDetailsOnDone: true,
       retryRound: retryRound,
     );
     return;
   }
   final approxTotal =
-      usage?.totalTokens ??
-      (approxPromptTokens + approxTokensFromChars(approxCompletionChars));
+      usage?.totalTokens ?? await estimateTotal(approxCompletionBytes);
   yield* emitDone(
     ids: StreamChunkIds('finish'),
     reasoningDetails: chatDecoder?.reasoningDetails,

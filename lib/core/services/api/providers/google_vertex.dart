@@ -1,4 +1,5 @@
 import '../../network/provider_http_exception.dart';
+import '../../network/inline_response.dart';
 import '../request_history_context.dart';
 import '../request_image_context.dart';
 import '../../../utils/provider_url.dart';
@@ -19,7 +20,9 @@ import '../native_input_attachments.dart';
 import '../tool_result_content.dart';
 import '../../model_spec/model_spec_resolver.dart';
 import '../reasoning/reasoning_dialects.dart';
+import '../generation/client_tool_guard.dart';
 import '../generation/tool_loop_runner.dart';
+import '../response_incomplete_exception.dart';
 import '../google_service_account_auth.dart';
 import '../stream/sse_framing.dart';
 import '../stream/stream_chunk.dart';
@@ -89,11 +92,11 @@ bool shouldAttachVertexMediaAuth(Uri uri) {
   return false;
 }
 
-Future<String> downloadRemoteAsBase64(
+Stream<List<int>> downloadGoogleMedia(
   http.Client client,
   ProviderConfig config,
   String url,
-) async {
+) async* {
   final uri = Uri.parse(url);
   final req = http.Request('GET', uri);
   // Attach Vertex auth only for allowlisted Google media hosts.
@@ -111,14 +114,13 @@ Future<String> downloadRemoteAsBase64(
   }
   final resp = await client.send(req);
   if (resp.statusCode < 200 || resp.statusCode >= 300) {
-    final err = await resp.stream.bytesToString();
+    final err = await boundedInlineResponse(
+      resp.stream,
+      contentLength: resp.contentLength,
+    ).transform(const Utf8Decoder(allowMalformed: true)).join();
     throw ProviderHttpException(resp, err);
   }
-  final bytes = await resp.stream.fold<List<int>>(<int>[], (acc, b) {
-    acc.addAll(b);
-    return acc;
-  });
-  return base64Encode(bytes);
+  yield* boundedInlineResponse(resp.stream, contentLength: resp.contentLength);
 }
 
 // Returns OAuth token for Vertex AI when serviceAccountJson is configured; otherwise null.
@@ -204,6 +206,7 @@ Stream<StreamChunk> sendGoogleVertexClaudeStream({
   final history = ClaudeHistory(
     replayServerToolBlocks: true,
     skipRedactedThinkingBlocks: false,
+    requiresThinkingSignature: true,
     reasoningReplay: spec.reasoning.replay,
     skipImageParsing: skipImageParsing,
     canImageInput: canImageInput,
@@ -213,7 +216,11 @@ Stream<StreamChunk> sendGoogleVertexClaudeStream({
       protocol: NativeInputProtocol.claude,
     ),
     userImagePaths: userImagePaths,
-    downloadRemoteImage: (url) => downloadRemoteAsBase64(client, config, url),
+    downloadRemoteImage: (url) => downloadGoogleMedia(
+      client,
+      config,
+      url,
+    ).transform(base64.encoder).join(),
   );
   final initialMessages = await history.build(nonSystemMessages);
 
@@ -370,8 +377,7 @@ Stream<StreamChunk> sendGoogleVertexClaudeStream({
           for (final block in content.whereType<Map>())
             Map<String, dynamic>.from(block),
         ];
-        final Map<String, Map<String, dynamic>> toolUses =
-            <String, Map<String, dynamic>>{}; // id -> {name,args}
+        final toolUses = <String, EmitToolCall>{};
         final roundId = 'round-${streamRound++}';
         for (var index = 0; index < content.length; index++) {
           final it = content[index];
@@ -391,26 +397,19 @@ Stream<StreamChunk> sendGoogleVertexClaudeStream({
           } else if (type == 'tool_use') {
             final id = (it['id'] ?? '').toString();
             final name = (it['name'] ?? '').toString();
-            final args =
-                (it['input'] as Map?)?.cast<String, dynamic>() ??
-                const <String, dynamic>{};
+            final args = requireToolArguments(it['input']);
             if (id.isNotEmpty) {
-              toolUses[id] = {'name': name, 'args': args};
+              toolUses[id] = emitToolCall(id: id, name: name, arguments: args);
             }
           }
         }
         lastAssistantBlocks = history.sanitize(assistantBlocks);
-        yield recordTurn(assistantBlocks);
+        // Never persist unanswerable tool_use blocks in the native turn.
         if (toolUses.isNotEmpty && onToolCall != null) {
-          pendingCalls = [
-            for (final e in toolUses.entries)
-              emitToolCall(
-                id: e.key,
-                name: (e.value['name'] ?? '').toString(),
-                arguments: (e.value['args'] as Map<String, dynamic>),
-              ),
-          ];
+          pendingCalls = toolUses.values.toList();
+          ClientToolGuard.checkBatch(pendingCalls);
         }
+        yield recordTurn(assistantBlocks);
         pauseTurn =
             toolUses.isEmpty &&
             allTools.isNotEmpty &&
@@ -424,49 +423,91 @@ Stream<StreamChunk> sendGoogleVertexClaudeStream({
         sourceId: 'round-${streamRound++}',
       );
       final executedToolIds = <String>{};
-
-      await for (final event in parseSseEventStrings(sse)) {
-        // Anthropic-on-Vertex reports failures in-band as `event: error` with
-        // {type:"error", error:{type,message}}; raise before the
-        // malformed-chunk guard below can swallow it.
-        throwIfInBandStreamError(event.data);
-        final decoded = decoder.accept(event);
-        for (final chunk in decoded.chunks) {
-          yield chunk;
-          if (chunk is ToolCallEnd &&
-              decoder.isClientTool(chunk.id) &&
-              onToolCall != null &&
-              executedToolIds.add(chunk.id)) {
-            final tool = decoder.clientTools[chunk.id]!;
-            final args = tool.decodedArguments;
-            final call = emitToolCall(
-              id: tool.id,
-              name: tool.name,
-              arguments: args,
-            );
-            await for (final resultChunk in executeClientTools(
-              calls: [call],
-              onToolCall: onToolCall,
-              usage: decoder.usage,
-              totalTokens: decoder.usage?.totalTokens ?? 0,
-            )) {
-              if (resultChunk is ToolCallResult) {
-                decoder.recordToolResult(
-                  tool.id,
-                  ClientToolResult(
-                    (resultChunk.output ?? '').toString(),
-                    metadata: resultChunk.metadata,
-                  ),
-                );
-              }
-              yield resultChunk;
+      // Tools run alongside the stream, look-only ones together.
+      final toolRound = onToolCall == null ? null : ClientToolRound(onToolCall);
+      Stream<StreamChunk> reportToolResults(
+        Iterable<ExecutedClientTool> executed,
+      ) async* {
+        for (final item in executed) {
+          await for (final resultChunk in emitExecutedClientTool(
+            item,
+            usage: decoder.usage,
+            totalTokens: decoder.usage?.totalTokens ?? 0,
+          )) {
+            if (resultChunk is ToolCallResult) {
+              decoder.recordToolResult(
+                item.call.id,
+                ClientToolResult(
+                  (resultChunk.output ?? '').toString(),
+                  metadata: resultChunk.metadata,
+                ),
+              );
             }
+            yield resultChunk;
           }
         }
-        if (decoded.completed) break;
       }
-      for (final chunk in decoder.onClosed()) {
-        yield chunk;
+
+      void startClientTool(StreamChunk chunk) {
+        if (chunk is ToolCallEnd &&
+            decoder.isClientTool(chunk.id) &&
+            toolRound != null &&
+            executedToolIds.add(chunk.id)) {
+          final tool = decoder.clientTools[chunk.id]!;
+          final arguments = tool.decodedArguments;
+          if (arguments == null) {
+            toolRound.interrupt(ToolCallInterruption.invalidArguments());
+            return;
+          }
+          final call = emitToolCall(
+            id: tool.id,
+            name: tool.name,
+            arguments: arguments,
+          );
+          toolRound.add(call);
+          pendingCalls.add(call);
+        }
+      }
+
+      try {
+        final events = parseSseEventStrings(sse);
+        await for (final event in toolRound?.alongside(events) ?? events) {
+          if (event == null) {
+            // A tool finished while the server had nothing to say.
+            yield* reportToolResults(toolRound!.takeFinished());
+            continue;
+          }
+          // Anthropic-on-Vertex reports failures in-band as `event: error`
+          // with {type:"error", error:{type,message}}; raise before the
+          // malformed-chunk guard below can swallow it.
+          throwIfInBandStreamError(event.data);
+          final decoded = decoder.accept(event);
+          for (final chunk in decoded.chunks) {
+            yield chunk;
+            startClientTool(chunk);
+          }
+          if (toolRound != null) {
+            yield* reportToolResults(toolRound.takeFinished());
+          }
+          if (decoded.completed) break;
+        }
+        // Some relays never close a tool block; the decoder ends those calls
+        // here, and they run like any other.
+        if (toolRound?.interrupted != true) {
+          for (final chunk in decoder.onClosed()) {
+            yield chunk;
+            startClientTool(chunk);
+            if (toolRound?.interrupted == true) break;
+          }
+        }
+        if (toolRound != null) {
+          await for (final item in toolRound.finish()) {
+            yield* reportToolResults([item]);
+          }
+        }
+      } finally {
+        // A reply that failed or was cancelled starts no tool still waiting.
+        toolRound?.close();
       }
 
       final usage = decoder.usage;
@@ -483,25 +524,8 @@ Stream<StreamChunk> sendGoogleVertexClaudeStream({
         return;
       }
 
-      pendingCalls = [
-        for (final tool in decoder.clientTools.values)
-          emitToolCall(
-            id: tool.id,
-            name: tool.name,
-            arguments: tool.decodedArguments,
-          ),
-      ];
       for (final tool in decoder.clientTools.values) {
-        var res = toolResultsContent[tool.id];
-        if (res == null && onToolCall != null) {
-          res = ClientToolResult.fromHandler(
-            await onToolCall(
-              tool.name,
-              tool.decodedArguments,
-              toolCallId: tool.id,
-            ),
-          );
-        }
+        final res = toolResultsContent[tool.id];
         lastStreamResults.add({
           'type': 'tool_result',
           'tool_use_id': tool.id,
@@ -516,7 +540,7 @@ Stream<StreamChunk> sendGoogleVertexClaudeStream({
       }
     },
     takeCalls: () => pendingCalls,
-    continueWithoutCalls: () => pauseTurn,
+    continueWithoutCalls: () => pauseTurn && lastAssistantBlocks.isNotEmpty,
     executeAfterRound: !stream,
     emitCalls: !stream,
     onToolCall: onToolCall,

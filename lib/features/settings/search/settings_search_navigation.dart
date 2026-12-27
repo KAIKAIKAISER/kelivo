@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../assistant/pages/assistant_settings_page.dart';
 import '../../backup/pages/backup_page.dart';
+import '../../chat/widgets/compression_settings_page.dart';
 import '../../instruction_injection/pages/instruction_injection_page.dart';
 import '../../mcp/pages/mcp_page.dart';
 import '../../model/pages/default_model_page.dart';
@@ -16,6 +17,7 @@ import '../../world_book/pages/world_book_page.dart';
 import '../pages/about_page.dart';
 import '../pages/auto_retry_page.dart';
 import '../pages/display_settings_page.dart';
+import '../pages/token_usage_display_page.dart';
 import '../pages/image_settings_page.dart';
 import '../pages/log_viewer_page.dart';
 import '../pages/memory_settings_page.dart';
@@ -25,6 +27,7 @@ import '../pages/network_proxy_page.dart';
 import '../pages/phone_control_settings_page.dart';
 import '../pages/sponsor_page.dart';
 import '../pages/storage_space_page.dart';
+import '../pages/chat_archive_page.dart';
 import '../pages/theme_advanced_settings_page.dart';
 import '../pages/theme_settings_page.dart';
 import '../pages/tool_schema_settings_page.dart';
@@ -43,10 +46,13 @@ Future<void> openMobileSettingsSearchResult(
       const ThemeAdvancedSettingsPage(),
     SettingsSearchDestination.chatDisplay =>
       const ChatItemDisplaySettingsPage(),
+    SettingsSearchDestination.tokenUsage => const TokenUsageDisplayPage(),
     SettingsSearchDestination.rendering => const RenderingSettingsPage(),
     SettingsSearchDestination.behavior => const BehaviorStartupSettingsPage(),
     SettingsSearchDestination.image => const ImageSettingsPage(),
     SettingsSearchDestination.messageStyle => const MessageStyleSettingsPage(),
+    SettingsSearchDestination.modelSelector =>
+      const ModelSelectorSettingsPage(),
     SettingsSearchDestination.autoRetry => const AutoRetryPage(),
     SettingsSearchDestination.haptics => const HapticsSettingsPage(),
     SettingsSearchDestination.background =>
@@ -55,6 +61,7 @@ Future<void> openMobileSettingsSearchResult(
     SettingsSearchDestination.phoneControl => const PhoneControlSettingsPage(),
     SettingsSearchDestination.providers => const ProvidersPage(),
     SettingsSearchDestination.defaultModel => const DefaultModelPage(),
+    SettingsSearchDestination.compression => const CompressionSettingsPage(),
     SettingsSearchDestination.search => const SearchServicesPage(),
     SettingsSearchDestination.tts => const TtsServicesPage(),
     SettingsSearchDestination.mcp => const McpPage(),
@@ -67,6 +74,7 @@ Future<void> openMobileSettingsSearchResult(
     SettingsSearchDestination.memory => const MemorySettingsPage(),
     SettingsSearchDestination.networkProxy => const NetworkProxyPage(),
     SettingsSearchDestination.backup => const BackupPage(),
+    SettingsSearchDestination.archive => const ChatArchivePage(),
     SettingsSearchDestination.storage => const StorageSpacePage(),
     SettingsSearchDestination.scheduledTasks => const ScheduledTasksPage(),
     SettingsSearchDestination.stats => const StatsPage(),

@@ -8,7 +8,10 @@ import '../features/model/widgets/model_spec_form/advanced_section.dart';
 import '../features/model/widgets/model_spec_form/basic_section.dart';
 import '../features/model/widgets/model_spec_form/builtin_tools_section.dart';
 import '../features/model/widgets/model_spec_form/limits_pricing_section.dart';
+import '../features/model/widgets/model_spec_form/time_pricing_editor.dart';
+import '../features/model/widgets/model_spec_form/media_pricing_section.dart';
 import '../features/model/widgets/model_spec_form/modality_ability_section.dart';
+import '../features/model/widgets/model_spec_form/media_options_section.dart';
 import '../features/model/widgets/model_spec_form/model_spec_form_controller.dart';
 import '../features/model/widgets/model_spec_form/reasoning_section.dart';
 import '../features/model/widgets/model_spec_form/strategy_section.dart';
@@ -22,12 +25,14 @@ Future<bool?> showDesktopModelSpecEditDialog(
   BuildContext context, {
   required String providerKey,
   required String modelKey,
+  bool openPricing = false,
 }) {
   return _openDialog(
     context,
     providerKey: providerKey,
     modelKey: modelKey,
     isNew: false,
+    openPricing: openPricing,
   );
 }
 
@@ -48,6 +53,7 @@ Future<bool?> _openDialog(
   required String providerKey,
   required String modelKey,
   required bool isNew,
+  bool openPricing = false,
 }) {
   return showGeneralDialog<bool>(
     context: context,
@@ -58,6 +64,7 @@ Future<bool?> _openDialog(
       providerKey: providerKey,
       modelKey: modelKey,
       isNew: isNew,
+      openPricing: openPricing,
     ),
     transitionBuilder: (ctx, anim, _, child) {
       final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
@@ -75,6 +82,7 @@ Future<bool?> _openDialog(
 enum _SpecSection {
   basic,
   modalities,
+  media,
   reasoning,
   strategy,
   limits,
@@ -87,11 +95,12 @@ class _ModelSpecEditDialogBody extends StatefulWidget {
     required this.providerKey,
     required this.modelKey,
     required this.isNew,
+    required this.openPricing,
   });
 
   final String providerKey;
   final String modelKey;
-  final bool isNew;
+  final bool isNew, openPricing;
 
   @override
   State<_ModelSpecEditDialogBody> createState() =>
@@ -102,6 +111,7 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
   late final ModelSpecFormController _controller;
   _SpecSection _section = _SpecSection.basic;
   bool _showDetail = true;
+  bool _editingSchedule = false;
 
   @override
   void initState() {
@@ -112,6 +122,11 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
       modelKey: widget.modelKey,
       isNew: widget.isNew,
     );
+    if (widget.openPricing) {
+      _section = _SpecSection.limits;
+    } else if (!widget.isNew && _controller.spec.type.isMedia) {
+      _section = _SpecSection.media;
+    }
   }
 
   @override
@@ -120,7 +135,10 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
     super.dispose();
   }
 
+  void _closeSchedule() => setState(() => _editingSchedule = false);
+
   Future<void> _save() async {
+    if (_controller.saving) return;
     final l10n = AppLocalizations.of(context)!;
     final error = _controller.validate(l10n);
     if (error != null) {
@@ -128,12 +146,14 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
       return;
     }
     final settings = context.read<SettingsProvider>();
-    final ok = await _controller.save(settings);
-    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    bool stillEditing() => mounted && route?.isCurrent != false;
+    final ok = await _controller.save(settings, canSave: stillEditing);
+    if (!mounted || !stillEditing()) return;
     if (!ok) {
       showAppSnackBar(
         context,
-        message: l10n.modelDetailSheetSaveFailedMessage,
+        message: _controller.saveErrorMessage(l10n),
         type: NotificationType.error,
       );
       return;
@@ -148,6 +168,10 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_editingSchedule) {
+            _closeSchedule();
+            return;
+          }
           Navigator.of(context).maybePop(false);
         },
       },
@@ -191,7 +215,9 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
                     child: DesktopAdaptivePanes(
                       sidebarWidth: 188,
                       showDetail: _showDetail,
-                      onBack: () => setState(() => _showDetail = false),
+                      onBack: _editingSchedule
+                          ? _closeSchedule
+                          : () => setState(() => _showDetail = false),
                       backLabel: _sectionLabel(l10n, section),
                       sidebar: ListView(
                         padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
@@ -204,6 +230,7 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
                               selected: item == section,
                               enabled: _sectionEnabled(item, spec),
                               onTap: () => setState(() {
+                                _editingSchedule = false;
                                 _section = item;
                                 _showDetail = true;
                               }),
@@ -211,6 +238,7 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
                         ],
                       ),
                       detail: ListView(
+                        key: ValueKey(_editingSchedule),
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                         children: [_sectionBody(section)],
                       ),
@@ -221,7 +249,9 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
                     onSecondary: () => Navigator.of(context).maybePop(false),
                     primaryKey: const ValueKey('model-spec-confirm'),
                     primaryIcon: widget.isNew ? Lucide.Plus : Lucide.Check,
-                    primaryLabel: widget.isNew
+                    primaryLabel: _controller.saving
+                        ? l10n.falCheckingModel
+                        : widget.isNew
                         ? l10n.modelDetailSheetAddButton
                         : l10n.modelDetailSheetConfirmButton,
                     onPrimary: _save,
@@ -244,18 +274,43 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
       _SpecSection.modalities => ModalityAbilitySection(
         controller: _controller,
       ),
+      _SpecSection.media => MediaOptionsSection(controller: _controller),
       _SpecSection.reasoning => ReasoningSection(controller: _controller),
       _SpecSection.strategy => StrategySection(controller: _controller),
-      _SpecSection.limits => LimitsPricingSection(controller: _controller),
+      _SpecSection.limits when _editingSchedule => DesktopTimePricingEditor(
+        controller: _controller,
+        onBack: _closeSchedule,
+      ),
+      _SpecSection.limits => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (!_controller.spec.type.isMedia)
+            LimitsPricingSection(
+              controller: _controller,
+              onOpenSchedule: () => setState(() => _editingSchedule = true),
+            ),
+          if (_controller.hasMediaSettings)
+            MediaPricingSection(controller: _controller),
+        ],
+      ),
       _SpecSection.advanced => AdvancedSection(controller: _controller),
       _SpecSection.tools => BuiltinToolsSection(controller: _controller),
     };
   }
 
   List<_SpecSection> _visibleSections(ModelSpec spec, bool showTools) {
+    if (spec.type.isMedia) {
+      return const [
+        _SpecSection.basic,
+        _SpecSection.media,
+        _SpecSection.limits,
+        _SpecSection.advanced,
+      ];
+    }
     return [
       _SpecSection.basic,
       _SpecSection.modalities,
+      if (_controller.hasMediaSettings) _SpecSection.media,
       if (spec.type != ModelType.embedding) ...[
         _SpecSection.reasoning,
         _SpecSection.strategy,
@@ -277,9 +332,13 @@ class _ModelSpecEditDialogBodyState extends State<_ModelSpecEditDialogBody> {
     return switch (section) {
       _SpecSection.basic => l10n.modelDetailSheetBasicTab,
       _SpecSection.modalities => l10n.modelSpecFormModalitiesSection,
+      _SpecSection.media => l10n.creationParameters,
       _SpecSection.reasoning => l10n.modelSpecFormReasoningSection,
       _SpecSection.strategy => l10n.modelSpecFormStrategySection,
-      _SpecSection.limits => l10n.modelSpecFormLimitsPricingSection,
+      _SpecSection.limits =>
+        _controller.spec.type.isMedia
+            ? l10n.mediaPricingTitle
+            : l10n.modelSpecFormLimitsPricingSection,
       _SpecSection.advanced => l10n.modelDetailSheetAdvancedTab,
       _SpecSection.tools => l10n.modelDetailSheetBuiltinToolsTab,
     };

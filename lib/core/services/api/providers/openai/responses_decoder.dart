@@ -1,12 +1,33 @@
 import 'dart:convert';
 
+import 'package:collection/collection.dart';
+
 import '../../../../models/token_usage.dart';
+import '../../../../utils/token_estimator.dart';
+import '../../request_tool_declarations.dart';
+import '../../generation/client_tool_guard.dart';
+import '../../response_incomplete_exception.dart';
 import '../../stream/sse_event.dart';
 import '../../stream/stream_chunk.dart';
 import '../../stream/stream_chunk_decoder.dart';
 import '../../stream/stream_chunk_ids.dart';
 import 'openai_request_shaping.dart';
 import 'responses_history.dart';
+
+import 'responses_image_payload.dart';
+export 'responses_image_payload.dart'
+    show
+        responsesImageFields,
+        isResponsesImageGenerationType,
+        responsesImageMime;
+
+/// An incomplete item is not executable even if its partial input happens
+/// to parse. Some compatible providers send a JSON object directly.
+String responsesToolArguments(Map item) {
+  if (item['status'] != null && item['status'] != 'completed') return '';
+  final raw = item['arguments'];
+  return raw is Map ? jsonEncode(raw) : (raw ?? '').toString();
+}
 
 class ResponsesFunctionCall {
   ResponsesFunctionCall({
@@ -29,14 +50,7 @@ class ResponsesFunctionCall {
   /// vendor `call_id` for the API transcript.
   String seriesId;
 
-  Map<String, dynamic> get decodedArguments {
-    try {
-      return (jsonDecode(args.isEmpty ? '{}' : args) as Map)
-          .cast<String, dynamic>();
-    } catch (_) {
-      return <String, dynamic>{};
-    }
-  }
+  Map<String, dynamic> get decodedArguments => requireToolArguments(args);
 
   Map<String, String> toIndexFields() => <String, String>{
     'call_id': callId,
@@ -46,24 +60,16 @@ class ResponsesFunctionCall {
   };
 }
 
-class ResponsesPendingImage {
-  const ResponsesPendingImage({
-    required this.index,
-    required this.base64,
-    this.outputFormat = '',
-  });
-
-  final int index;
-  final String base64;
-  final String outputFormat;
-}
-
 /// Stateful OpenAI Responses SSE decoder. One instance per HTTP response.
 class ResponsesStreamDecoder implements StreamChunkDecoder {
-  ResponsesStreamDecoder({this.initialUsage, String sourceId = 'stream'})
-    : _ids = StreamChunkIds(sourceId);
+  ResponsesStreamDecoder({
+    this.initialUsage,
+    this.grokTools,
+    String sourceId = 'stream',
+  }) : _ids = StreamChunkIds(sourceId);
 
   final TokenUsage? initialUsage;
+  final RequestToolDeclarations? grokTools;
   final StreamChunkIds _ids;
   TokenUsage? _round;
 
@@ -71,12 +77,46 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
 
   String? finishReason;
   bool completed = false;
-  int approxCompletionChars = 0;
+  final completionSize = TokenTextSize();
   String? responseId;
   int? lastSequenceNumber;
+  int emittedTextChars = 0;
   bool _emittedResponseIdArtifact = false;
 
+  void reopenForResume() {
+    if (!completed) _closed = false;
+  }
+
   final _outputItems = <int, Map<String, dynamic>>{};
+  final _pendingOutput = <int>{};
+  final _guard = StreamedToolGuard();
+  final _toolIndices = <String, int>{};
+  bool _invalidToolArguments = false;
+
+  void _rememberOutput(int index, Map item) {
+    // Server video reads cannot hand off to a client tool. Drop sampled
+    // frame and PCM data as it arrives instead of retaining every segment.
+    if (item['execution'] == 'server' &&
+        item['type'] == 'video_read_call_output') {
+      return;
+    }
+    _outputItems[index] = item.cast<String, dynamic>();
+    _pendingOutput.add(index);
+  }
+
+  /// Compact only items delivered by this event, before reading the next one.
+  Future<DecodeResult> acceptForReplay(SseEvent event) async {
+    final decoded = accept(event);
+    _guard.check();
+    for (final index in _pendingOutput) {
+      _outputItems[index] = await storeResponsesImageFields(
+        _outputItems[index]!,
+      );
+    }
+    _pendingOutput.clear();
+    return decoded;
+  }
+
   List<Map<String, dynamic>> get outputItems => [
     for (final index in _outputItems.keys.toList()..sort())
       _outputItems[index]!,
@@ -86,8 +126,6 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
       <int, ResponsesFunctionCall>{};
   final Map<String, ResponsesFunctionCall> toolCallsByKey =
       <String, ResponsesFunctionCall>{};
-  final Map<int, ResponsesPendingImage> imagesByIndex =
-      <int, ResponsesPendingImage>{};
 
   final Map<int, String> _toolEventIdsByIndex = <int, String>{};
   final Map<String, String> _toolEventIdsByKey = <String, String>{};
@@ -95,6 +133,7 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
   final Set<String> _endedToolIds = <String>{};
   final Map<int, String> _imageIdsByIndex = <int, String>{};
   final Set<String> _openImageIds = <String>{};
+  final _imageMimes = <String, String>{};
   final Set<String> _endedImageIds = <String>{};
   final Set<String> _openServerToolIds = <String>{};
   final Set<String> _endedServerToolIds = <String>{};
@@ -132,6 +171,7 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
       toolCallsByIndex.isNotEmpty || toolCallsByKey.isNotEmpty;
 
   List<ResponsesFunctionCall> takeFunctionCalls() {
+    if (_invalidToolArguments) throw ToolCallInterruption.invalidArguments();
     if (toolCallsByIndex.isNotEmpty) {
       final sorted = toolCallsByIndex.keys.toList()..sort();
       return [
@@ -153,11 +193,6 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
           _toolEventIdsByKey[entry.key],
         ),
     ];
-  }
-
-  List<ResponsesPendingImage> takeImages() {
-    final sorted = imagesByIndex.keys.toList()..sort();
-    return [for (final index in sorted) imagesByIndex[index]!];
   }
 
   @override
@@ -233,16 +268,19 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
   void _parseEvent(Map<String, dynamic> obj, List<StreamChunk> chunks) {
     if (responseId != null && !_emittedResponseIdArtifact) {
       _emittedResponseIdArtifact = true;
-      chunks.add(ProviderArtifact(
-        kind: responsesResponseIdArtifactKind,
-        payload: responseId!,
-      ));
+      chunks.add(
+        ProviderArtifact(
+          kind: responsesResponseIdArtifactKind,
+          payload: responseId!,
+        ),
+      );
     }
     final type = obj['type'];
     if (type == 'response.output_text.delta') {
       final delta = obj['delta'];
       if (delta is String && delta.isNotEmpty) {
-        approxCompletionChars += delta.length;
+        completionSize.add(delta);
+        emittedTextChars += delta.length;
         chunks.add(TextDelta(id: _textSeriesId(obj), text: delta));
       }
       return;
@@ -265,7 +303,9 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
       } else if (item is Map && (item['type'] ?? '') == 'function_call') {
         final callId = (item['call_id'] ?? '').toString();
         final name = (item['name'] ?? '').toString();
-        final args = (item['arguments'] ?? '').toString();
+        final raw = item['arguments'];
+        final args = raw is Map ? jsonEncode(raw) : (raw ?? '').toString();
+        _indexTool(idx, item);
         toolCallsByIndex[idx] = ResponsesFunctionCall(
           index: idx,
           callId: callId,
@@ -278,12 +318,14 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
         );
         _assignSeriesId(toolCallsByIndex[idx]!, eventId);
         chunks.addAll(_startTool(eventId, name: name, args: args));
-      } else if (item is Map && _isImageGenerationType(item['type'])) {
-        imagesByIndex.putIfAbsent(
-          idx,
-          () => ResponsesPendingImage(index: idx, base64: ''),
+      } else if (item is Map && isResponsesImageGenerationType(item['type'])) {
+        chunks.addAll(
+          _startImage(
+            idx,
+            itemId: (item['id'] ?? '').toString(),
+            format: item['output_format'],
+          ),
         );
-        chunks.addAll(_startImage(idx, itemId: (item['id'] ?? '').toString()));
       } else if (item is Map && _isResponsesServerTool(item['type'])) {
         chunks.addAll(_startServerTool(item.cast<String, dynamic>()));
       }
@@ -293,22 +335,39 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
       final b64 = (obj['partial_image_b64'] ?? '').toString();
       if (b64.isNotEmpty) {
         final idx = (obj['output_index'] ?? 0) as int;
-        imagesByIndex[idx] = ResponsesPendingImage(
-          index: idx,
-          base64: b64,
-          outputFormat: (obj['output_format'] ?? '').toString(),
-        );
         final imageId = _imageSeriesId(
           idx,
           itemId: (obj['item_id'] ?? '').toString(),
         );
-        chunks.addAll(_startImage(idx, itemId: imageId));
+        chunks.addAll(
+          _startImage(
+            idx,
+            itemId: imageId,
+            format: obj['output_format'],
+            source: b64,
+          ),
+        );
         chunks.add(ImageSnapshot(id: imageId, data: _rawImageBase64(b64)));
       }
       return;
     }
-    if (type == 'response.function_call_arguments.delta') {
-      final idx = (obj['output_index'] ?? 0) as int;
+    if (type == 'response.function_call_arguments.delta' ||
+        type == 'response.function_call_arguments.done') {
+      final index = obj['output_index'];
+      final known = _toolIndices[obj['item_id']];
+      final idx = index == null ? known : index as int;
+      if (idx == null || (known != null && known != idx)) {
+        _invalidToolArguments = true;
+        return;
+      }
+      if (type == 'response.function_call_arguments.done') {
+        final entry = toolCallsByIndex[idx];
+        if (entry != null) {
+          _completeToolArguments(entry, obj, chunks);
+          _guard.observe(idx, entry.name, entry.args);
+        }
+        return;
+      }
       final delta = (obj['delta'] ?? '').toString();
       final entry = toolCallsByIndex.putIfAbsent(
         idx,
@@ -327,12 +386,16 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
     }
     if (type == 'response.output_item.done') {
       final item = obj['item'];
-      final idx = (obj['output_index'] ?? 0) as int;
-      if (item is Map) _outputItems[idx] = item.cast<String, dynamic>();
+      final idx =
+          (obj['output_index'] ??
+                  (item is Map ? _knownToolIndex(item) : null) ??
+                  0)
+              as int;
+      if (item is Map) _rememberOutput(idx, item);
       if (item is Map && item['type'] == 'reasoning') {
         chunks.addAll(_endReasoning(_reasoningSeriesId(obj)));
       } else if (item is Map && (item['type'] ?? '') == 'function_call') {
-        final args = (item['arguments'] ?? '').toString();
+        _indexTool(idx, item);
         final entry = toolCallsByIndex.putIfAbsent(
           idx,
           () => ResponsesFunctionCall(
@@ -341,7 +404,6 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
             name: (item['name'] ?? '').toString(),
           ),
         );
-        if (args.isNotEmpty) entry.args = args;
         if (entry.callId.isEmpty) {
           entry.callId = (item['call_id'] ?? '').toString();
         }
@@ -355,30 +417,28 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
               : (item['id'] ?? '').toString(),
         );
         _assignSeriesId(entry, eventId);
-        if (args.isNotEmpty && !_openToolIds.contains(eventId)) {
-          chunks.addAll(_startTool(eventId, name: entry.name, args: args));
-        }
+        chunks.addAll(_startTool(eventId, name: entry.name));
+        _completeToolArguments(entry, item, chunks);
+        _guard.observe(idx, entry.name, entry.args);
         chunks.addAll(_endTool(eventId));
-      } else if (item is Map && _isImageGenerationType(item['type'])) {
+      } else if (item is Map && isResponsesImageGenerationType(item['type'])) {
         final source = responsesImageGenerationSource(item);
-        // Remote URLs are already renderable; only base64 needs saving.
-        if (source.isNotEmpty && !_isRemoteImageUrl(source)) {
-          imagesByIndex[idx] = ResponsesPendingImage(
-            index: idx,
-            base64: source,
-            outputFormat: (item['output_format'] ?? item['outputFormat'] ?? '')
-                .toString(),
-          );
-        }
         final imageId = _imageSeriesId(
           idx,
           itemId: (item['id'] ?? '').toString(),
         );
-        chunks.addAll(_startImage(idx, itemId: imageId));
+        chunks.addAll(
+          _startImage(
+            idx,
+            itemId: imageId,
+            format: item['output_format'] ?? item['outputFormat'],
+            source: source,
+          ),
+        );
         if (source.isNotEmpty) {
           chunks.add(ImageSnapshot(id: imageId, data: _rawImageBase64(source)));
+          chunks.addAll(_endImage(imageId));
         }
-        chunks.addAll(_endImage(imageId));
       } else if (item is Map && _isResponsesServerTool(item['type'])) {
         chunks.addAll(
           _endServerTool(
@@ -431,13 +491,67 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
     if (output is Map) {
       final content = (output['content'] ?? '').toString();
       if (content.isNotEmpty) {
-        approxCompletionChars += content.length;
+        completionSize.add(content);
         chunks.add(TextDelta(id: _ids.text(), text: content));
       }
       if (obj['usage'] != null) {
         _round = _mergeUsage(_round, obj['usage']);
         if (usage != null) chunks.add(Usage(usage!));
       }
+    }
+  }
+
+  // Relays can shorten or reorder the terminal output array. Match its
+  // function calls to the stream by provider IDs before using positions.
+  int? _knownToolIndex(Map item) =>
+      _toolIndices[item['call_id']] ?? _toolIndices[item['id']];
+
+  void _indexTool(int index, Map item) {
+    for (final id in [item['id'], item['call_id']]) {
+      if (id is String &&
+          id.isNotEmpty &&
+          (_toolIndices[id] ??= index) != index) {
+        _invalidToolArguments = true;
+      }
+    }
+  }
+
+  // A final snapshot may supply an unsent suffix. The card, history and
+  // execution must agree. Never overwrite a conflicting streamed argument.
+  void _completeToolArguments(
+    ResponsesFunctionCall entry,
+    Map item,
+    List<StreamChunk> chunks,
+  ) {
+    final id = item['call_id'];
+    if ((item['status'] != null && item['status'] != 'completed') ||
+        (id is String &&
+            id.isNotEmpty &&
+            entry.callId.isNotEmpty &&
+            id != entry.callId)) {
+      _invalidToolArguments = true;
+      return;
+    }
+    if (!item.containsKey('arguments')) return;
+    final raw = responsesToolArguments(item);
+    if (raw == entry.args) return;
+    if (raw.startsWith(entry.args) && !_endedToolIds.contains(entry.seriesId)) {
+      chunks.add(
+        ToolCallDelta(
+          id: entry.seriesId,
+          inputDelta: raw.substring(entry.args.length),
+        ),
+      );
+      entry.args = raw;
+      return;
+    }
+    final previous = parseToolArguments(entry.args);
+    if (previous == null ||
+        !const DeepCollectionEquality().equals(
+          previous,
+          parseToolArguments(raw),
+        )) {
+      _invalidToolArguments = true;
     }
   }
 
@@ -457,19 +571,49 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
       }
       final output = response['output'];
       if (output is List) {
+        final grok = grokTools;
+        Set<String>? seen;
         for (var index = 0; index < output.length; index++) {
           final item = output[index];
           if (item is Map) {
+            final isCall = item['type'] == 'function_call';
+            final slot = isCall ? _knownToolIndex(item) ?? index : index;
+            if (grok != null && isCall && !toolCallsByIndex.containsKey(slot)) {
+              if (!failed &&
+                  (response['status'] == null ||
+                      response['status'] == 'completed') &&
+                  !_outputItems.containsKey(index) &&
+                  toolCallsByKey.isEmpty) {
+                // Match the normalized IDs used by the approval and tool
+                // handlers, including an earlier streamed item's series ID.
+                seen ??= {
+                  for (final call in toolCallsByIndex.values) ...[
+                    call.callId.trim(),
+                    call.seriesId.trim(),
+                  ],
+                };
+                _recoverGrokCall(index, item, grok, seen, chunks);
+              }
+              continue;
+            }
+            // Some relays omit output_item.done. A terminal rejection or
+            // truncated snapshot must not authorize earlier placeholder args.
+            if (!failed && isCall) {
+              final entry = toolCallsByIndex[slot];
+              if (entry != null) {
+                _indexTool(slot, item);
+                _completeToolArguments(entry, item, chunks);
+              }
+            }
             // output_item.done owns the completed reasoning state. Some
             // terminal envelopes omit it or contain only a reduced snapshot.
-            _outputItems.putIfAbsent(index, () => item.cast<String, dynamic>());
+            if (!_outputItems.containsKey(slot)) _rememberOutput(slot, item);
           }
         }
         try {
           _collectCitations(output);
-          _collectCompletedImages(output);
+          _emitCompletedImages(output, chunks);
         } catch (_) {}
-        _emitCollectedImages(chunks);
         for (final item in outputItems) {
           if (_isResponsesServerTool(item['type']) &&
               !_endedServerToolIds.contains((item['id'] ?? '').toString())) {
@@ -491,6 +635,44 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
         : ServerToolStatus.completed;
     chunks.addAll(_closeOpenSeries(serverStatus: status));
     completed = true;
+  }
+
+  void _recoverGrokCall(
+    int index,
+    Map item,
+    RequestToolDeclarations tools,
+    Set<String> seen,
+    List<StreamChunk> chunks,
+  ) {
+    final id = item['call_id'];
+    final name = item['name'];
+    final args = item['arguments'];
+    if (id is! String ||
+        id.isEmpty ||
+        id.trim() != id ||
+        seen.contains(id) ||
+        name is! String ||
+        tools.advertisedName(name) == null ||
+        args is! String ||
+        item['status'] != null && item['status'] != 'completed') {
+      return;
+    }
+    // A truncated argument string must never become an empty-argument call.
+    try {
+      if (jsonDecode(args) is! Map) return;
+    } on FormatException {
+      return;
+    }
+    seen.add(id);
+    _rememberOutput(index, item);
+    toolCallsByIndex[index] = ResponsesFunctionCall(
+      index: index,
+      callId: id,
+      name: name,
+      args: args,
+    );
+    chunks.addAll(_startTool(id, name: name, args: args));
+    chunks.addAll(_endTool(id));
   }
 
   void _collectCitations(List<dynamic> output) {
@@ -523,22 +705,26 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
     }
   }
 
-  void _collectCompletedImages(List<dynamic> output) {
-    for (var outputIndex = 0; outputIndex < output.length; outputIndex++) {
-      final it = output[outputIndex];
-      if (it is! Map || !_isImageGenerationType(it['type'])) continue;
-      final source = responsesImageGenerationSource(it);
-      if (source.isEmpty || _isRemoteImageUrl(source)) continue;
-      imagesByIndex[outputIndex] = ResponsesPendingImage(
-        index: outputIndex,
-        base64: source,
-        outputFormat: (it['output_format'] ?? it['outputFormat'] ?? '')
-            .toString(),
-      );
-      final itemId = (it['id'] ?? '').toString();
-      if (itemId.isNotEmpty) {
-        _imageIdsByIndex.putIfAbsent(outputIndex, () => itemId);
+  void _emitCompletedImages(List<dynamic> output, List<StreamChunk> chunks) {
+    for (var index = 0; index < output.length; index++) {
+      final item = output[index];
+      if (item is! Map || !isResponsesImageGenerationType(item['type'])) {
+        continue;
       }
+      final source = responsesImageGenerationSource(item);
+      if (source.isEmpty) continue;
+      final id = _imageSeriesId(index, itemId: (item['id'] ?? '').toString());
+      if (_endedImageIds.contains(id)) continue;
+      chunks.addAll(
+        _startImage(
+          index,
+          itemId: id,
+          format: item['output_format'] ?? item['outputFormat'],
+          source: source,
+        ),
+      );
+      chunks.add(ImageSnapshot(id: id, data: _rawImageBase64(source)));
+      chunks.addAll(_endImage(id));
     }
   }
 
@@ -574,20 +760,6 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
           ),
       ], id: _ids.searchSticky()),
     );
-  }
-
-  void _emitCollectedImages(List<StreamChunk> chunks) {
-    final sorted = imagesByIndex.keys.toList()..sort();
-    for (final idx in sorted) {
-      final image = imagesByIndex[idx]!;
-      if (image.base64.isEmpty) continue;
-      final id = _imageSeriesId(idx);
-      chunks.addAll(_startImage(idx, itemId: id));
-      if (!_endedImageIds.contains(id)) {
-        chunks.add(ImageSnapshot(id: id, data: _rawImageBase64(image.base64)));
-        chunks.addAll(_endImage(id));
-      }
-    }
   }
 
   String _toolSeriesId(int index, {String vendorId = ''}) {
@@ -646,12 +818,25 @@ class ResponsesStreamDecoder implements StreamChunkDecoder {
     return id;
   }
 
-  List<StreamChunk> _startImage(int index, {String itemId = ''}) {
+  List<StreamChunk> _startImage(
+    int index, {
+    String itemId = '',
+    dynamic format,
+    String? source,
+  }) {
     final id = _imageSeriesId(index, itemId: itemId);
-    if (_endedImageIds.contains(id) || !_openImageIds.add(id)) {
-      return const <StreamChunk>[];
-    }
-    return <StreamChunk>[ImageStart(id: id)];
+    if (_endedImageIds.contains(id)) return const [];
+    final declaredMime = source != null && source.startsWith('data:')
+        ? mimeTypeFromImageUri(source)
+        : null;
+    final mime =
+        declaredMime ??
+        (format is String && format.isNotEmpty
+            ? responsesImageMime(format)
+            : _imageMimes[id] ?? 'image/png');
+    if (!_openImageIds.add(id) && _imageMimes[id] == mime) return const [];
+    _imageMimes[id] = mime;
+    return [ImageStart(id: id, mimeType: mime)];
   }
 
   List<StreamChunk> _endImage(String id) {
@@ -751,7 +936,7 @@ bool _isResponsesServerTool(dynamic type) {
       value == 'function_call' ||
       value == 'message' ||
       value == 'reasoning' ||
-      _isImageGenerationType(value)) {
+      isResponsesImageGenerationType(value)) {
     return false;
   }
   if (value.contains('search')) return true;
@@ -782,11 +967,6 @@ ServerToolStatus _serverToolStatus(
   };
 }
 
-bool _isRemoteImageUrl(String raw) {
-  final trimmed = raw.trim().toLowerCase();
-  return trimmed.startsWith('http://') || trimmed.startsWith('https://');
-}
-
 String _rawImageBase64(String raw) {
   final marker = ';base64,';
   final index = raw.indexOf(marker);
@@ -801,23 +981,12 @@ String _rawImageBase64(String raw) {
 /// OpenRouter returns `imageUrl` / `imageB64` (bare or wrapped in `{url: ...}`);
 /// OpenAI returns base64 in `result`.
 String responsesImageGenerationSource(Map<dynamic, dynamic> item) {
-  for (final key in const <String>[
-    'imageUrl',
-    'image_url',
-    'imageB64',
-    'image_b64',
-    'result',
-  ]) {
+  for (final key in responsesImageFields) {
     final raw = item[key];
     final value = raw is Map ? raw['url'] : raw;
     if (value is String && value.trim().isNotEmpty) return value.trim();
   }
   return '';
-}
-
-bool _isImageGenerationType(dynamic type) {
-  return type == 'image_generation_call' ||
-      type == 'openrouter:image_generation';
 }
 
 TokenUsage? _mergeUsage(TokenUsage? current, dynamic rawUsage) {

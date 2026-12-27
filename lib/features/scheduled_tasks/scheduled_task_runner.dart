@@ -1,3 +1,4 @@
+import '../../core/services/subagent/delegation.dart';
 import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
@@ -50,7 +51,9 @@ Future<Map<String, Object?>> runScheduledTask(
   if (assistant == null) throw StateError('assistant_missing');
   Conversation? targetConversation;
   if (task.mode != ScheduledTaskMode.newChat) {
-    targetConversation = chat.getConversation(task.conversationId ?? '');
+    targetConversation = chat.getCompleteConversation(
+      task.conversationId ?? '',
+    );
     if (targetConversation == null ||
         chat.isTemporaryConversation(targetConversation.id) ||
         targetConversation.assistantId != assistant.id) {
@@ -84,6 +87,13 @@ Future<Map<String, Object?>> runScheduledTask(
     cancellation.check();
     final server = mcp.getById(id);
     if (server == null || !server.enabled) continue;
+    if (server.followConversationWorkspace) {
+      await mcp.discoverWorkspaceTools((
+        serverId: id,
+        workspaceId: workspaceId,
+      ), refresh: true);
+      continue;
+    }
     await mcp.connect(id);
     cancellation.check();
     // connect() starts tool discovery without waiting for the cached snapshot.
@@ -95,7 +105,7 @@ Future<Map<String, Object?>> runScheduledTask(
   }
   cancellation.check();
   if (targetConversation != null &&
-      chat.getConversation(targetConversation.id)?.assistantId !=
+      chat.getCompleteConversation(targetConversation.id)?.assistantId !=
           assistant.id) {
     throw StateError('conversation_missing');
   }
@@ -174,7 +184,13 @@ Future<Map<String, Object?>> runScheduledTask(
     }
     // Preserve tool approval rules. Unattended runs cannot answer for the user.
     if (approvals.pendingRequests.any(
-          (r) => r.conversationId == conversation.id,
+          (r) =>
+              r.conversationId == conversation.id ||
+              (r.conversationId != null &&
+                  chat
+                          .getConversation(r.conversationId!)
+                          ?.subagent?['parent'] ==
+                      conversation.id),
         ) ||
         questions.pendingRequests.values.any(
           (r) => r.conversationId == conversation.id,
