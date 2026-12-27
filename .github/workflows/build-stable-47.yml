@@ -210,14 +210,16 @@ jobs:
 
       - name: 🔧 选择 Xcode 26+ (iOS 26 SDK)
         run: |
-          if ! xcodebuild -version | grep -qE "Xcode (26|27)"; then
+          XCODE_VER="$(xcodebuild -version)"
+          echo "$XCODE_VER"
+          if ! printf '%s\n' "$XCODE_VER" | grep -qE "Xcode (26|27)"; then
             XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
             if [ -n "$XCODE_26" ]; then
               echo "Switching Xcode to $XCODE_26"
               sudo xcode-select -s "$XCODE_26/Contents/Developer"
+              xcodebuild -version
             fi
           fi
-          xcodebuild -version
 
       - name: 🧰 准备 iSH 沙箱产物
         run: |
@@ -282,20 +284,29 @@ jobs:
           mkdir Payload
           cp -r Runner.app Payload/
           zip -r ../../../Kelivo_ios_${VERSION}.ipa Payload
-      - name: 🚀 发布到 Release
-        if: ${{ github.event.inputs.publish_release == 'true' && github.event.inputs.release_tag != '' }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.release_tag }}
-          name: ${{ github.event.inputs.release_tag }}
-          prerelease: ${{ github.event.inputs.prerelease }}
-          files: Kelivo_ios_*.ipa
-
       - name: 📤 上传构建产物
         uses: actions/upload-artifact@v4
         with:
           name: iOS-IPA
           path: Kelivo_ios_*.ipa
+
+      - name: 🚀 发布到 Release
+        if: ${{ github.event.inputs.publish_release == 'true' && github.event.inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          IS_PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" Kelivo_ios_*.ipa --clobber
+          else
+            EXTRA_ARGS=""
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EXTRA_ARGS="--prerelease"
+            fi
+            gh release create "$RELEASE_TAG" Kelivo_ios_*.ipa --title "$RELEASE_TAG" $EXTRA_ARGS
+          fi
 
   # macOS 构建
   macos:
