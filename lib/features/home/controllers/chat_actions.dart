@@ -26,9 +26,8 @@ import '../../../core/services/api/request_history_context.dart';
 import '../../../core/services/api/request_image_context.dart';
 import '../../../core/services/api/response_incomplete_exception.dart';
 import '../../../core/services/api/request_token_estimate.dart';
-import '../../../core/services/api/chat_api_helpers.dart'
-    show customBody, UsageLimitException;
-import '../../provider/widgets/oauth_account_card.dart' show oauthDisplayTime;
+import '../../../core/services/api/chat_api_helpers.dart' show customBody;
+import '../../../core/services/quota/exhaustion.dart';
 import '../../../core/services/model_spec/model_spec_resolver.dart';
 import '../../../core/models/context_operation.dart';
 import '../../../core/services/auth/provider_oauth_service.dart';
@@ -52,6 +51,8 @@ import '../../../core/services/api/chat_api_service.dart';
 import 'package:http/http.dart' as http;
 import '../../../core/services/api/providers/openai/responses_api.dart';
 import '../../../core/services/api/providers/openai/responses_decoder.dart';
+import '../../../core/services/api_key_manager.dart';
+import '../../../core/services/network/provider_http_exception.dart';
 import '../../../core/services/api/providers/openai/responses_history.dart';
 import '../../../core/services/api/providers/claude/claude_history.dart';
 import '../../../core/services/api/reasoning/reasoning_selection.dart';
@@ -2705,7 +2706,9 @@ class ChatActions {
     final client = http.Client();
     try {
       final settings = contextProvider.read<SettingsProvider>();
-      final config = settings.getProviderConfig(providerId);
+      final config = settings
+          .getProviderConfig(providerId)
+          .forModelProtocol(modelId);
       final url = nativeResponsesEndpoint(config);
 
       final statusObj = await fetchOpenAIResponseStatus(
@@ -2827,7 +2830,9 @@ class ChatActions {
             modelId.isNotEmpty) {
           try {
             final settings = contextProvider.read<SettingsProvider>();
-            final config = settings.getProviderConfig(providerId);
+            final config = settings
+                .getProviderConfig(providerId)
+                .forModelProtocol(modelId);
             final client = http.Client();
             unawaited(
               cancelOpenAIResponse(
@@ -4352,8 +4357,23 @@ class ChatActions {
             hadImages: (state.ctx.imageContext?.lastRequestImageCount ?? 0) > 0,
           )
         : null;
+    final quotaFailure = quotaFailurePart(
+      e,
+      state.ctx.config,
+      state.ctx.settings.balanceRefresh.cachedForRequest(
+        state.ctx.providerKey,
+        state.ctx.config,
+      ),
+      modelId: state.ctx.modelId,
+      assistantHeaders: state.ctx.extraHeaders,
+    );
     var errorText = oauthFailure ? '' : e.toString();
-    if (e is ImageContextBudgetException && contextProvider.mounted) {
+    if (e is KeyGroupUnavailable && contextProvider.mounted) {
+      final l = AppLocalizations.of(contextProvider)!;
+      errorText = l.keyGroupUnavailable(
+        e.group.isEmpty ? l.keyGroupDefault : e.group,
+      );
+    } else if (e is ImageContextBudgetException && contextProvider.mounted) {
       errorText = formatImageContextBudgetError(
         e,
         AppLocalizations.of(contextProvider)!,
@@ -4365,11 +4385,6 @@ class ChatActions {
           config: state.ctx.config,
           l10n: l10n,
         );
-        if (e is UsageLimitException &&
-            state.ctx.config.oauthProvider == OAuthProvider.chatgpt) {
-          final time = oauthDisplayTime(contextProvider, e.resetsAt);
-          errorText = '$errorText\n\n${l10n.oauthResetsAt(time)}';
-        }
       }
     }
     final tier = state.ctx.serviceTier;
@@ -4400,7 +4415,9 @@ class ChatActions {
         .trim()
         .isEmpty;
     final errorParts = await _sanitizeAssistantImageParts(
-      truncation != null
+      quotaFailure != null
+          ? [..._assistantPartsForState(state), quotaFailure]
+          : truncation != null
           ? [..._assistantPartsForState(state), truncation]
           : assistantPartsForStreamError(
               parts: _assistantPartsForState(state),
@@ -4443,6 +4460,8 @@ class ChatActions {
         terminalState: GenerationRunState.failed,
         errorCode: oauthFailure
             ? 'oauth_login_required'
+            : quotaFailure != null
+            ? 'provider_quota_exhausted'
             : truncation != null
             ? 'response_output_limit'
             : 'generation_failed',
@@ -4474,7 +4493,9 @@ class ChatActions {
           if (identical(_conversationStreams[conversationId], subscription)) {
             _conversationStreams.remove(conversationId);
           }
-          if (!oauthFailure && truncation == null) {
+          if (quotaFailure != null) {
+            state.ctx.settings.refreshBalanceAfterReply(state.ctx.providerKey);
+          } else if (!oauthFailure && truncation == null) {
             final limit = reportedContextLimit(errorText);
             if (limit != null && !hadHistoryContext) {
               final ctx = state.ctx;
@@ -4514,7 +4535,21 @@ class ChatActions {
             } else {
               if (chatService.getConversation(conversationId)?.subagent ==
                   null) {
-                onStreamError?.call(errorText);
+                final ctx = state.ctx;
+                final protocol = ctx.config.modelProtocol(ctx.modelId);
+                if (e is ProviderHttpException &&
+                    ctx.config.supportsChatProtocols &&
+                    protocol != null &&
+                    viewModel.onProtocolError != null) {
+                  viewModel.onProtocolError!(
+                    ctx.providerKey,
+                    ctx.modelId,
+                    protocol,
+                    errorText,
+                  );
+                } else {
+                  onStreamError?.call(errorText);
+                }
               }
             }
           }

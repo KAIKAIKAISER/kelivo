@@ -589,19 +589,35 @@ jobs:
 
           # 编译安装程序
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer.iss"
-      - name: 🚀 发布到 Release
-        if: ${{ github.event.inputs.publish_release == 'true' && github.event.inputs.release_tag != '' }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.release_tag }}
-          name: ${{ github.event.inputs.release_tag }}
-          prerelease: ${{ github.event.inputs.prerelease }}
-          files: Kelivo_windows_*_setup.exe
       - name: 📤 上传构建产物 (Installer)
         uses: actions/upload-artifact@v4
         with:
           name: Windows-Installer${{ matrix.suffix }}
           path: Kelivo_windows_*_setup.exe
+
+      - name: 🚀 发布到 Release
+        if: ${{ github.event.inputs.publish_release == 'true' && github.event.inputs.release_tag != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          IS_PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem -Filter 'Kelivo_windows_*_setup.exe' | Select-Object -ExpandProperty FullName)
+          if ($files.Count -eq 0) { throw 'No Windows setup exe found' }
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:RELEASE_TAG --json tagName | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($releaseExists) {
+            gh release upload $env:RELEASE_TAG @files --clobber
+          } else {
+            $extra = @()
+            if ($env:IS_PRERELEASE -eq 'true') { $extra += '--prerelease' }
+            gh release create $env:RELEASE_TAG @files --title $env:RELEASE_TAG @extra
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # Linux 构建
   linux:
@@ -756,13 +772,15 @@ jobs:
           EOF
 
           # 创建 desktop 文件
-          cat > deb/usr/share/applications/kelivo.desktop << EOF
+          cat > deb/usr/share/applications/com.psyche.kelivo.desktop << EOF
           [Desktop Entry]
           Name=Kelivo
           Exec=/opt/kelivo/kelivo
           Icon=kelivo
           Type=Application
           Categories=Utility;
+          Terminal=false
+          StartupWMClass=com.psyche.kelivo
           EOF
 
           ICON_SOURCE="linux/kelivo.png"
@@ -853,13 +871,15 @@ jobs:
           ln -s /opt/kelivo/kelivo %{buildroot}/usr/bin/kelivo
 
           mkdir -p %{buildroot}/usr/share/applications
-          cat > %{buildroot}/usr/share/applications/kelivo.desktop << 'DESKTOPEOF'
+          cat > %{buildroot}/usr/share/applications/com.psyche.kelivo.desktop << 'DESKTOPEOF'
           [Desktop Entry]
           Name=Kelivo
           Exec=/opt/kelivo/kelivo
           Icon=kelivo
           Type=Application
           Categories=Utility;
+          Terminal=false
+          StartupWMClass=com.psyche.kelivo
           DESKTOPEOF
 
           mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
@@ -868,7 +888,7 @@ jobs:
           %files
           /opt/kelivo/*
           /usr/bin/kelivo
-          /usr/share/applications/kelivo.desktop
+          /usr/share/applications/com.psyche.kelivo.desktop
           /usr/share/icons/hicolor/256x256/apps/kelivo.png
 
           %changelog
